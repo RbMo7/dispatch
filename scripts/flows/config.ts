@@ -76,13 +76,24 @@ export function baseRunKey(name: string): `0x${string}` {
 
 export const baseAddress = (key: `0x${string}`) => privateKeyToAccount(key).address;
 
-/** The Senders every flow run uses: `payouts` (funded fixture keys) and `refunds` (run keys the run funds). */
+/** The Senders every flow run uses: `payouts` (funded fixture keys), and `refunds` and `signed` (run keys the run funds). */
 export function senderKeys() {
   return {
-    solana: { payouts: solanaPayoutsKeypair(), refunds: solanaRunKeypair('refunds') },
-    base: { payouts: basePayoutsKey(), refunds: baseRunKey('refunds') },
+    solana: {
+      payouts: solanaPayoutsKeypair(),
+      refunds: solanaRunKeypair('refunds'),
+      signed: solanaRunKeypair('signed'),
+    },
+    base: {
+      payouts: basePayoutsKey(),
+      refunds: baseRunKey('refunds'),
+      signed: baseRunKey('signed'),
+    },
   };
 }
+
+/** Rows 15 and 16 with lists: the allowances pay only from a payment list the company signed (ADR-0070). */
+export const SIGNED_ALLOWANCE = process.env.FLOWS_SIGNED_ALLOWANCE === '1';
 
 /** What `prepare.ts` deployed or created on chain, cached so a rerun reuses it. */
 export type Assets = {

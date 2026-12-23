@@ -736,9 +736,16 @@ describe('Solana: a hacked engine asks for payments', () => {
       /other than a payment/,
     ],
     [
-      'a bigger heap',
-      () => [ComputeBudgetProgram.requestHeapFrame({ bytes: 65_536 }), pay(bob, 100)],
-      /ComputeBudget instruction 1/,
+      'a ComputeBudget instruction the engine never sends',
+      () => [
+        new TransactionInstruction({
+          programId: ComputeBudgetProgram.programId,
+          keys: [],
+          data: Buffer.from([4, 0, 0, 1, 0]),
+        }),
+        pay(bob, 100),
+      ],
+      /ComputeBudget instruction 4/,
     ],
     [
       'a huge fee',
@@ -857,6 +864,21 @@ describe('Solana: a hacked engine asks for payments', () => {
 
     it('proposes without one: the Approvers decide', async () => {
       expect(await askMember([propose])).toEqual(signed);
+    });
+
+    it('executes an approved proposal without one, with the larger heap an execute needs', async () => {
+      const execute = new TransactionInstruction({
+        programId: squads,
+        keys: [ro(multisig)],
+        data: Buffer.from('c208a15799a419ab', 'hex'),
+      });
+      expect(
+        await askMember([
+          ComputeBudgetProgram.requestHeapFrame({ bytes: 256 * 1024 }),
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+          execute,
+        ]),
+      ).toEqual(signed);
     });
 
     it('refuses a proposal hidden beside a listed payment', async () => {

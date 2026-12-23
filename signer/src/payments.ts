@@ -18,6 +18,7 @@ import {
 import type { Curve } from './backends/key-backend.js';
 import { SOLANA_PROGRAMS } from './effects.js';
 import type { ListedPayment } from './payment-list.js';
+import { COMPUTE_BUDGET_INSTRUCTIONS } from './squads.js';
 
 /** One payment a transaction makes, as its own bytes say it. */
 export type MadePayment = {
@@ -46,8 +47,6 @@ const TRANSFER_CHECKED_LENGTH = 10;
 const SYSTEM_TRANSFER = 2;
 const SYSTEM_TRANSFER_LENGTH = 12;
 const CREATE_IDEMPOTENT = 1;
-/** setComputeUnitLimit and setComputeUnitPrice. */
-const COMPUTE_BUDGET_INSTRUCTIONS: ReadonlySet<number> = new Set([2, 3]);
 /** `spendingLimitUse`'s accounts: multisig, member, spending limit, vault, recipient, ... */
 const SPENDING_LIMIT_VAULT = 3;
 

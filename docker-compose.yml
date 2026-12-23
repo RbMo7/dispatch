@@ -76,6 +76,11 @@ services:
       SIGNER_CONFIG: ${SIGNER_CONFIG:-/app/signer.config.dev.json}
       SIGNER_KEYFILE: /app/keys.dev.json
       SIGNER_KEYSTORE_DIR: /app/local/keystore
+      # ADR-0070: used only by a key whose policy has requireSignedPayments.
+      # The URLs come from .env and should be another provider's than the engine's.
+      SIGNER_RECORD: /app/record/payments.sqlite
+      SIGNER_BASE_RPC_URL: ${SIGNER_BASE_RPC_URL:-}
+      SIGNER_SOLANA_RPC_URL: ${SIGNER_SOLANA_RPC_URL:-}
       # Taken from the shell that runs `docker compose`, never from a file:
       # the local backend's passphrase, and the privy and aws-kms credentials.
       SIGNER_KEYSTORE_PASSPHRASE:
@@ -88,8 +93,11 @@ services:
       AWS_SESSION_TOKEN:
     volumes:
       - ./signer/local:/app/local:ro
+      - signer-record:/app/record
     ports:
       - '8421:8421'
 
 volumes:
   postgres-data:
+  # Which payments the Signer has signed for. Losing it is safe but stops every list signed before.
+  signer-record:

@@ -44,7 +44,12 @@ type RowResult = {
   notes: string[];
 };
 
-function engineTarget(): EngineTarget & { proxyUrl: string | null } {
+type Target = EngineTarget & {
+  proxyUrl: string | null;
+  signer?: { url: string; token: string };
+};
+
+function engineTarget(): Target {
   if (process.env.FLOWS_ENGINE_URL) {
     return {
       url: process.env.FLOWS_ENGINE_URL,
@@ -103,11 +108,13 @@ const wallets: Wallets = {
   solana: {
     payouts: keys.solana.payouts.publicKey.toBase58(),
     refunds: keys.solana.refunds.publicKey.toBase58(),
+    signed: keys.solana.signed.publicKey.toBase58(),
     relay: solanaRunKeypair('relay'),
   },
   base: {
     payouts: baseAddress(keys.base.payouts),
     refunds: baseAddress(keys.base.refunds),
+    signed: baseAddress(keys.base.signed),
     relayKey: baseRunKey('relay'),
   },
 };
@@ -127,6 +134,7 @@ const ctx: FlowContext = {
   multisigs,
   wallets,
   proxyUrl: target.proxyUrl,
+  signer: target.signer ?? null,
   staleBlockhash: await new Connection(SOLANA_RPC_URL, 'confirmed').getLatestBlockhash('confirmed'),
   key: (label) => `flows-${runId}-${label}`,
   paceMs,

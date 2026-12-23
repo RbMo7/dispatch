@@ -19,7 +19,10 @@ import {
   baseAddress,
   readJson,
   REPO_ROOT,
+  BASE_RPC_URL,
   senderKeys,
+  SIGNED_ALLOWANCE,
+  SOLANA_RPC_URL,
   statePath,
   writeJson,
 } from './config.js';
@@ -33,6 +36,7 @@ import {
   squadsSpendingLimits,
 } from './multisig.js';
 import { prepareAssets, prepareExtraToken } from './prepare.js';
+import { companyPublicKey, MAX_FEE } from './signed-payments.js';
 
 const API_PORT = Number(process.env.FLOWS_API_PORT ?? 8501);
 const SIGNER_PORT = Number(process.env.FLOWS_SIGNER_PORT ?? 8502);
@@ -46,6 +50,8 @@ export type EngineHandle = {
   authToken: string;
   operatorToken: string;
   proxyUrl: string;
+  /** What the engine's server holds, so row 18 can play someone who took it over. */
+  signer: { url: string; token: string };
   databaseUrl: string;
   pids: number[];
 };
@@ -79,14 +85,26 @@ function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
   const solana = {
     payouts: keys.solana.payouts.publicKey.toBase58(),
     refunds: keys.solana.refunds.publicKey.toBase58(),
+    signed: keys.solana.signed.publicKey.toBase58(),
   };
-  const base = { payouts: baseAddress(keys.base.payouts), refunds: baseAddress(keys.base.refunds) };
+  const base = {
+    payouts: baseAddress(keys.base.payouts),
+    refunds: baseAddress(keys.base.refunds),
+    signed: baseAddress(keys.base.signed),
+  };
+  /** ADR-0070: the key pays only what the company's own key signed for. */
+  const listsOnly = (chain: 'solana' | 'base') => ({
+    requireSignedPayments: [companyPublicKey()],
+    maxFeePerTransaction: MAX_FEE[chain],
+  });
+  const allowanceLists = (chain: 'solana' | 'base') => (SIGNED_ALLOWANCE ? listsOnly(chain) : {});
   writeJson(statePath('senders.json'), {
     solana: {
       default: 'payouts',
       senders: {
         payouts: { address: solana.payouts },
         refunds: { address: solana.refunds },
+        signed: { address: solana.signed },
         treasury: {
           mode: 'squads',
           multisig: multisigs.squads.multisig,
@@ -107,6 +125,7 @@ function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
       senders: {
         payouts: { address: base.payouts },
         refunds: { address: base.refunds },
+        signed: { address: base.signed },
         treasury: {
           mode: 'safe',
           safe: multisigs.safe.safe,
@@ -121,6 +140,18 @@ function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
   writeJson(statePath('signer-config.json'), {
     [solana.payouts]: { curve: 'ed25519', backend: 'keyfile', keyRef: 'solana-payouts' },
     [solana.refunds]: { curve: 'ed25519', backend: 'keyfile', keyRef: 'solana-refunds' },
+    [solana.signed]: {
+      curve: 'ed25519',
+      backend: 'keyfile',
+      keyRef: 'solana-signed',
+      policy: listsOnly('solana'),
+    },
+    [base.signed]: {
+      curve: 'secp256k1',
+      backend: 'keyfile',
+      keyRef: 'base-signed',
+      policy: { chainIds: [84532], ...listsOnly('base') },
+    },
     [base.payouts]: { curve: 'secp256k1', backend: 'keyfile', keyRef: 'base-payouts' },
     [base.refunds]: { curve: 'secp256k1', backend: 'keyfile', keyRef: 'base-refunds' },
     // The multisig keys carry the policies the engine's pin check asks for (ADR-0055).
@@ -128,7 +159,11 @@ function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
       curve: 'ed25519',
       backend: 'keyfile',
       keyRef: 'squads-member',
-      policy: { allowedMultisig: multisigs.squads.multisig, allowSpendingLimit: true },
+      policy: {
+        allowedMultisig: multisigs.squads.multisig,
+        allowSpendingLimit: true,
+        ...allowanceLists('solana'),
+      },
     },
     [multisigs.safe.executor]: {
       curve: 'secp256k1',
@@ -140,6 +175,7 @@ function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
         allowedSafe: multisigs.safe.safe,
         allowSpendingLimit: true,
         allowedRecipients: [base.payouts],
+        ...allowanceLists('base'),
       },
     },
   });
@@ -149,11 +185,13 @@ function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
     ed25519: {
       'solana-payouts': seed(keys.solana.payouts),
       'solana-refunds': seed(keys.solana.refunds),
+      'solana-signed': seed(keys.solana.signed),
       'squads-member': seed(squads.member),
     },
     secp256k1: {
       'base-payouts': keys.base.payouts.slice(2),
       'base-refunds': keys.base.refunds.slice(2),
+      'base-signed': keys.base.signed.slice(2),
       'safe-executor': safe.executor.slice(2),
     },
   });
@@ -210,6 +248,7 @@ async function up(): Promise<EngineHandle> {
     authToken: randomBytes(32).toString('hex'),
     operatorToken: randomBytes(32).toString('hex'),
     proxyUrl,
+    signer: { url: `http://127.0.0.1:${SIGNER_PORT}`, token: signerToken },
     databaseUrl: databaseUrl(),
     pids: [],
   };
@@ -237,6 +276,10 @@ async function up(): Promise<EngineHandle> {
       SIGNER_AUTH_TOKEN: signerToken,
       SIGNER_CONFIG: statePath('signer-config.json'),
       SIGNER_KEYFILE: statePath('signer-keys.json'),
+      // Its own view of each chain, not the proxy the engine reads through.
+      SIGNER_RECORD: statePath('signer-record.sqlite'),
+      SIGNER_BASE_RPC_URL: BASE_RPC_URL,
+      SIGNER_SOLANA_RPC_URL: SOLANA_RPC_URL,
     }),
   );
   handle.pids.push(
@@ -254,7 +297,7 @@ async function up(): Promise<EngineHandle> {
   handle.pids.push(
     launch('worker', ['src/worker.ts'], REPO_ROOT, {
       ...engineEnv,
-      SIGNER_URL: `http://127.0.0.1:${SIGNER_PORT}`,
+      SIGNER_URL: handle.signer.url,
       SIGNER_AUTH_TOKEN: signerToken,
     }),
   );
