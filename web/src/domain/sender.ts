@@ -33,6 +33,17 @@ export interface SignerKey {
   readAt: string;
 }
 
+/** ADR-0069: one spending limit within which the engine pays without a vote. */
+export interface AllowanceLimit {
+  /** The whole limit per period, and what is left of it now. */
+  amount: Money;
+  remaining: Money;
+  /** When it next refills; null for a limit that never does. */
+  resetsAt: Date | null;
+  /** The only recipients it may pay; null for any. */
+  recipients: string[] | null;
+}
+
 /** ADR-0064: nonces of the Sender's wallet that something other than this engine used in the last 24 hours. */
 export interface ForeignActivity {
   /** When the worker first saw the most recent of them. */
@@ -51,7 +62,13 @@ export interface Sender {
   network: Network;
   mode: SenderMode;
   address: string;
-  multisig: { address: string; threshold: Read<number>; engineKey: string } | null;
+  multisig: {
+    address: string;
+    threshold: Read<number>;
+    engineKey: string;
+    /** Null when the allowance is off: every Dispatch then waits for approval. */
+    allowance: Read<AllowanceLimit[]> | null;
+  } | null;
   balances: Holding[];
   signerKey: Read<SignerKey>;
   /** Base only; null when nothing else sent from the wallet. */
