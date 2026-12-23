@@ -1,5 +1,7 @@
 # Multisig approval is a Chain Handler capability, and a proposal never mixes Dispatches
 
+Amended by ADR-0069 (the capability has an optional allowance, which pays a Dispatch with no proposal).
+
 ADR-0049 and ADR-0051 settled who does what for a Multisig Sender on Solana and Base. They did not settle where the shared machinery lives: the `AWAITING_APPROVAL` state, the persisted proposal, the watch loop, the deadline and the Funding Check. The Solana tickets would build it first. If they built it inside the Solana handler or the Coordinator with chain checks, the Safe tickets would rewrite it. ADR-0049 said a cross-chain interface should wait for Safe to be the second implementation (ADR-0012). This ADR revises that, and settles one question ADR-0051's accumulation rule left open.
 
 ## Decision

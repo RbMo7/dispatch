@@ -1,6 +1,6 @@
 # Pay from a multisig
 
-When the operator makes a Squads multisig on Solana or a Safe on Base the Sender, people approve every run of payments before money moves. You still call the same API. This guide shows what changes for your code: one more status, an `approval` block on each item, a deadline, and a timeout that is not a failure.
+When the operator makes a Squads multisig on Solana or a Safe on Base the Sender, people approve every run of payments before money moves, except the runs that fit an [allowance](#allowance) they set. You still call the same API. This guide shows what changes for your code: one more status, an `approval` block on each item, a deadline, and a timeout that is not a failure.
 
 [Set up a multisig Sender](../self-hosting/multisig.md) is the operator's side: creating the multisig, the engine's key, and the page for Approvers.
 
@@ -12,10 +12,10 @@ When the operator makes a Squads multisig on Solana or a Safe on Base the Sender
 | | Treasury | Multisig Sender |
 | --- | --- | --- |
 | Where the funds sit | Most in the multisig, a working balance in a hot Sender | All in the multisig |
-| Who approves | M of N approve each top-up | M of N approve every payment run |
+| Who approves | M of N approve each top-up | M of N approve every payment run, except those within an [allowance](#allowance) |
 | Engine settings | None. The Sender is configured as usual. | `SOLANA_SENDER_MODE=multisig` or `BASE_SENDER_MODE=safe`, and more |
-| A stolen Sender key loses | The working balance | Nothing, if the Signer's policy holds. The engine's key can only propose and execute. |
-| Throughput | As fast as a plain Sender | One approval round per Proposal. On Base, one Proposal in flight per Safe at a time. |
+| A stolen Sender key loses | The working balance | Nothing, if the Signer's policy holds. The engine's key can only propose and execute. With an allowance, what is left of it, again after each refill until the Approvers remove it. |
+| Throughput | As fast as a plain Sender | One approval round per Proposal. On Base, one Proposal in flight per Safe at a time. Payments within an allowance do not wait. |
 | Failure when short | `INSUFFICIENT_FUNDS`, naming the top-up | `INSUFFICIENT_FUNDS`, naming which balance is short |
 
 Choose a Treasury when you accept a hot wallet with a bounded balance and you want speed. Choose a Multisig Sender when no single key or host may move a payment run on its own. [List Senders](../openapi.yaml#list-senders) tells you which you have: `mode` is `squads` or `safe` for a Multisig Sender.
@@ -31,7 +31,7 @@ The engine groups a Dispatch's payments into Proposals, and a Proposal never mix
 - **Squads** holds at most 12 transfers per Proposal, fewer when the transaction would pass Solana's 1,232-byte limit. The engine creates the Proposals one after another, and they can all be open at once, to be approved and executed in any order.
 - **Safe** holds up to `BASE_SAFE_BUNDLE_LIMIT` payments per Proposal, 50 by default, in one MultiSend. A Safe's nonce is sequential, so the engine keeps one open Proposal per Safe and creates the next only when the previous one is resolved.
 
-500 payments on Squads at 12 per Proposal are 42 Proposals, and with a threshold of 2 that is 84 votes. If you send a Dispatch per payment, you get a Proposal per payment. Send small payments together in fewer, larger Dispatches, or ask the operator for a Treasury and a hot Sender for that traffic.
+500 payments on Squads at 12 per Proposal are 42 Proposals, and with a threshold of 2 that is 84 votes. If you send a Dispatch per payment, you get a Proposal per payment. Send small payments together in fewer, larger Dispatches, or ask the operator for an [allowance](#allowance), or a Treasury and a hot Sender, for that traffic.
 
 ## 3. Submit as usual
 
@@ -143,6 +143,36 @@ The engine keeps reading a timed-out Proposal for 30 days after the timeout (`SO
 While the engine watches, the Proposal's amounts stay counted as `committed` in the Funding Check, so new Dispatches can be refused with `INSUFFICIENT_FUNDS`. Rejecting a dead Proposal in the app releases them at the next read.
 
 Treat `APPROVAL_TIMEOUT` like any `abandoned` item. Check the multisig before you send the payment again, or it may happen twice. To make a timed-out Proposal dead, an Approver rejects it in the app. The engine cannot cancel it, and neither can [Cancel a Dispatch](./cancel.md).
+
+## Allowance
+
+An operator can turn on an [allowance](../self-hosting/multisig.md#pay-within-an-allowance): a limit the Approvers set in the multisig, such as 5,000 USDC a day, that the engine may pay from without a vote. You send the same requests. For each Dispatch the engine decides:
+
+- **It fits.** Every payment is within what is left of the limit. The items go `queued`, `broadcasting`, `confirmed`, as for a plain Sender, and carry no `approval` block.
+- **It does not fit.** The whole Dispatch waits for approval, as described above. One payment over the limit makes all of them wait, so send a large payment in a Dispatch of its own.
+
+You cannot choose the route, and a Dispatch can wait even though it is under the limit: earlier payments may have used it up, or the engine could not read it. Rarely, one that started to go out is stopped partway, and only the rest waits. Handle `awaiting_approval` in every case, and read each item's own `status`.
+
+[List Senders](../openapi.yaml#list-senders) shows what is left, in `multisig.allowance`. It is `null` when the allowance is off. This one is from a run on Solana devnet:
+
+```json
+"allowance": {
+  "limits": [
+    {
+      "asset": "SOL",
+      "decimals": 9,
+      "amount": "3000000",
+      "remaining": "2000000",
+      "resetsAt": "2026-12-24T04:50:04.000Z",
+      "recipients": ["33zPSL7vhxoi6TU8DAeTJCrmcmEU7zsmhZGh7BrDjCXf"]
+    }
+  ]
+}
+```
+
+`amount` is the whole limit for one period and `remaining` is what is left of it, both in the smallest unit. `resetsAt` is when it next refills, or `null` for a limit that never does. `recipients` lists the only addresses it may pay, or is `null` for any. A payment to anyone else waits for approval.
+
+An allowance payment can fail like any other sent transaction. If one expires on Solana before it lands and the limit no longer covers it, the item is `failed` with `CHAIN_REJECTED`. Nothing was paid, so you can send it again.
 
 ## Follow a Proposal in the timeline
 

@@ -25,7 +25,7 @@ Single-context (`CONTEXT.md` + `docs/adr/` at repo root). See `docs/agents/domai
 
 ## Where things stand
 
-As of 2026-11-02.
+As of 2026-12-23.
 
 - `old-docs/` is a frozen snapshot from the prior product this repo diverged from. Reference only, never current.
 - **Wire format and docs.** `docs/openapi.yaml` pins the `/v1` wire format, and `src/api/openapi.contract.test.ts` drives the real routes through its examples, so a route that drifts from it, or a `/v1` route it lacks, fails CI (ADR-0066). Older ADRs that cite `docs/api.md` mean `docs/openapi.yaml`. The docs site (`docs/`, rendered by `web/`) is written for a developer: Get started, Guides, the REST API reference built from `docs/openapi.yaml`, and Self-hosting. ADRs and `CONTEXT.md` stay in the repo but are not on the site, and the docs build fails on an `ADR-NNNN` reference, an em or en dash, or a filler word in a page. `docs/self-hosting/mainnet.md` is the mainnet checklist.
@@ -69,8 +69,13 @@ The chain engine, through PR #108:
 - Timeline entries follow the order things happened, from stored times rather than inferred ones; a cancelled Dispatch returns `cancellation` (`at`, `tokenKind`, `reason`); a Base revert names its reason from an `eth_call` replay (#169). Rows 4, 6 to 10 and 13 of `scripts/flows/` ran after these changes.
 - `scripts/flows/` covers every row of the spec's table, 1 to 14 (#167). It creates a fresh 2-of-3 Squads multisig on devnet and a fresh 2-of-3 Safe 1.4.1 on Base Sepolia, with the Safe's executor registered as a delegate, and sends through them as `treasury` Senders in the senders file, beside the plain `payouts` and `refunds` Senders, with the dev Signer holding their keys under the pinned policies. Every row ran on `main` after #185, and the examples in the Assets, contract, multisig and error docs were run against that engine.
 
+### Spending allowance
+
+`.scratch/spending-allowance/spec.md`; ADR-0069. A Multisig Sender can pay a Dispatch without a vote when all of it fits a spending limit its Approvers gave the engine's key, in Squads or in Safe's allowance module. Off by default, and turned on in two places: the engine's setting and `allowSpendingLimit` in the Signer's policy. Rows 15 and 16 of `scripts/flows/` ran it through the API, the worker and a separate Signer.
+
 ### Unproven
 
+- The Safe allowance on Base Sepolia itself and with Safe's hosted service: row 16 ran on a local fork, with `scripts/flows/safe-service.ts` in the service's place, because the shared Base key has no test ETH. Safe's allowance module 0.1.0, which exists on Base mainnet only, has not run at all.
 - The opt-in multisig e2e tests (`RUN_SQUADS=1`, `RUN_SAFE=1`) themselves, against a Multisig Sender in a senders file. The same paths, and the Signer pin check against a live Signer, ran in `scripts/flows/` rows 11 and 12.
 - `init` starting the services under Docker Compose, and the setup checks against live Base.
 - The AWS KMS backend against a real key (#61).
@@ -80,7 +85,6 @@ The chain engine, through PR #108:
 
 Every open issue carries one status label (see above).
 
-- `in-progress`: #170 (Postgres-tier and `src/setup/init.test.ts` tests fail intermittently under load: Node's clock against Postgres `now()`, and the docs reference tests).
-- `in-review`: #167 (the live run of every flow, including Squads and Safe). #145, whose live criterion (one run per chain through a plain and a multisig Sender) the #167 run meets.
+- `in-review`: #188 to #191 (four small console fixes, PRs #192 to #195). #196 (the spending allowance).
 - `blocked`: #175 (the Safe executor key, the foreign-nonce record write, duplicate warnings).
 - `waiting`: #61 (needs operator AWS keys), #91 (a human checks that the Squads app shows a batch's contents), #96 (human checks before mainnet: Squads app labels and rent collector, Safe plan quotas, delegate removal, self-hosting).

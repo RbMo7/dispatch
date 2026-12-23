@@ -211,6 +211,12 @@ Checks the engine's own key against the multisig:
 
 A key that can vote could approve its own proposals. A key that is not a member or delegate cannot propose at all. The worker refuses to start on the same failures. Fix: change the member's permissions in the Squads app, or have a Safe owner register the executor as a delegate, as [Set up a multisig Sender](./multisig.md) describes.
 
+### Allowance has a limit
+
+Id `multisig.allowance`. Runs in doctor and the worker, once per Multisig Sender whose [allowance](./multisig.md#pay-within-an-allowance) is on.
+
+Reads the spending limits the Approvers gave the engine's key. It warns when there are none, and when they cannot be read, because every payment then waits for approval. Some Solana RPC providers do not serve `getProgramAccounts`, the call that finds the limits, or serve it only on a paid plan. Fix: have the Approvers give the key a limit, use an RPC that serves the call, or name the limits in `SOLANA_MULTISIG_SPENDING_LIMITS`.
+
 ## Console
 
 ### Built

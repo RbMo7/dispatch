@@ -3,7 +3,7 @@
 This guide is for an operator who wants people to approve the money the engine moves. It covers two independent patterns, on Solana with Squads v4 and on Base with Safe:
 
 - **Treasury.** A multisig holds most of the funds and tops up an ordinary hot Sender. No engine setting is involved.
-- **Multisig Sender.** The Sender is the multisig. The engine proposes each bundle of payments, the Approvers vote in the multisig's app, and the engine executes once enough have approved.
+- **Multisig Sender.** The Sender is the multisig. The engine proposes each bundle of payments, the Approvers vote in the multisig's app, and the engine executes once enough have approved. With an [allowance](#pay-within-an-allowance), payments inside a limit the Approvers set go out without a vote.
 
 [Pay from a multisig](../guides/multisig.md) is the developer's side: the statuses, the `approval` block and what a timeout means for a caller. This page helps you choose, sets up each chain, has the page to hand your Approvers, and lists the behaviors to know before you rely on it.
 
@@ -18,17 +18,17 @@ This guide describes what the code does. Batch proposals on Solana are **not bui
 | | Treasury | Multisig Sender |
 | --- | --- | --- |
 | Where the funds sit | Most in the multisig, a working balance in a hot Sender | All in the multisig |
-| Who approves | M-of-N approve each top-up | M-of-N approve every payment run |
+| Who approves | M-of-N approve each top-up | M-of-N approve every payment run, except those within an [allowance](#pay-within-an-allowance) |
 | Engine settings | None. The Sender is configured as usual. | `SOLANA_SENDER_MODE=multisig` or `BASE_SENDER_MODE=safe`, and more, or a `squads` or `safe` Sender in the senders file |
-| A stolen Sender key loses | The working balance | The engine's key can only propose and execute, so nothing, if the Signer's policy holds |
-| Throughput | As fast as a plain Sender | One approval round per proposal. On Base, one proposal in flight per Safe at a time. |
+| A stolen Sender key loses | The working balance | The engine's key can only propose and execute, so nothing, if the Signer's policy holds. With an allowance, what is left of it, again after each refill until the Approvers remove it. |
+| Throughput | As fast as a plain Sender | One approval round per proposal. On Base, one proposal in flight per Safe at a time. Payments within an allowance do not wait. |
 | Failure when short | `INSUFFICIENT_FUNDS`, naming the top-up | `INSUFFICIENT_FUNDS`, naming which balance is short |
 
 Choose a **Treasury** when you can accept a hot wallet with a bounded balance, and you want speed. Choose a **Multisig Sender** when no single key or host may move a payment run on its own. They are independent: you may use either, both or neither.
 
-If your callers send many small Dispatches, a Multisig Sender produces many small proposals and so many approvals (see [below](#many-small-dispatches-mean-many-small-proposals)). Use a Treasury with a hot Sender for that traffic.
+If your callers send many small Dispatches, a Multisig Sender produces many small proposals and so many approvals (see [below](#many-small-dispatches-mean-many-small-proposals)). Use an [allowance](#pay-within-an-allowance), or a Treasury with a hot Sender, for that traffic.
 
-You do not have to choose per chain. A senders file ([`senders.example.json`](../../senders.example.json), `SENDERS_FILE`) names several Senders per chain, each in its own mode: a hot `payouts` Sender for routine traffic and a `squads` or `safe` `treasury` Sender beside it, for instance. A Managed Dispatch names the one it pays from with `sender` ([Create a Dispatch](../openapi.yaml#create-a-dispatch)), or pays from the chain's default. Each Sender has its own key, Funding Check, nonces, Proposals and startup checks, so an open Proposal on the multisig Sender never holds up the hot one. In the file, a Squads Sender is `{ "mode": "squads", "multisig", "memberKey" }` and a Safe Sender `{ "mode": "safe", "safe", "executor" }`, with the optional `approvalDeadlineMs`, `approvalRewatchWindowMs`, and for Safe `txServiceUrl`, `apiKey` and `bundleLimit`, which mirror the variables below. With a senders file, the per-chain Sender variables below are ignored.
+You do not have to choose per chain. A senders file ([`senders.example.json`](../../senders.example.json), `SENDERS_FILE`) names several Senders per chain, each in its own mode: a hot `payouts` Sender for routine traffic and a `squads` or `safe` `treasury` Sender beside it, for instance. A Managed Dispatch names the one it pays from with `sender` ([Create a Dispatch](../openapi.yaml#create-a-dispatch)), or pays from the chain's default. Each Sender has its own key, Funding Check, nonces, Proposals and startup checks, so an open Proposal on the multisig Sender never holds up the hot one. In the file, a Squads Sender is `{ "mode": "squads", "multisig", "memberKey" }` and a Safe Sender `{ "mode": "safe", "safe", "executor" }`, with the optional `approvalDeadlineMs`, `approvalRewatchWindowMs` and `allowance`, for Squads `spendingLimits`, and for Safe `txServiceUrl`, `apiKey` and `bundleLimit`, which mirror the variables below. With a senders file, the per-chain Sender variables below are ignored.
 
 ### Treasury
 
@@ -41,7 +41,7 @@ The engine never sees the Treasury. Size the working balance to the largest run 
 
 ## What the engine's key is allowed to do
 
-The engine proposes and executes, and never approves. No host the engine runs on, and no key the Signer holds for it, can reach the threshold. The engine refuses to start if its key could vote or is an owner, and the Signer's policy pins that key to the one multisig, so it can sign nothing else. At startup the engine asks the Signer what the key is pinned to, and refuses to start for a key that is unpinned, pinned elsewhere, or on a Signer too old to say.
+The engine proposes and executes, and never approves. No host the engine runs on, and no key the Signer holds for it, can reach the threshold. The one way its key can move money without a vote is an [allowance](#pay-within-an-allowance) that the Approvers gave it and that you turned on. The engine refuses to start if its key could vote or is an owner, and the Signer's policy pins that key to the one multisig, so it can sign nothing else. At startup the engine asks the Signer what the key is pinned to, and refuses to start for a key that is unpinned, pinned elsewhere, or on a Signer too old to say.
 
 ## Squads on Solana
 
@@ -110,6 +110,8 @@ These go on the worker, next to your other Solana settings. [`.env.example`](../
 | `SOLANA_SENDER_ADDRESS` | the derived vault | Leave it unset. If you set it, it must equal the vault, or the engine refuses to start. |
 | `SOLANA_APPROVAL_DEADLINE_MS` | `259200000` (72 hours) | How long a proposal waits for approval, counted from its creation. A whole number of milliseconds above zero. |
 | `SOLANA_APPROVAL_REWATCH_WINDOW_MS` | `2592000000` (30 days) | How long, counted from the timeout, the engine keeps reading a timed-out proposal for a late execution or rejection. See [after a timeout](#what-the-engine-does-and-does-not-do-after-a-timeout). |
+| `SOLANA_MULTISIG_ALLOWANCE` | `false` | `true` pays a Dispatch that fits the member key's spending limits without a vote. See [Pay within an allowance](#pay-within-an-allowance). |
+| `SOLANA_MULTISIG_SPENDING_LIMITS` | none | The spending limits to use, as comma-separated account addresses. Empty looks them up on the chain. |
 
 In single mode, setting `SOLANA_MULTISIG_ADDRESS` or `SOLANA_MULTISIG_MEMBER_ADDRESS` is an error, so a half-edited config never starts quietly.
 
@@ -147,6 +149,7 @@ Start the worker. Before anything is sent it checks, and refuses to start on:
 | `[member permission mask is exactly 5]` | Any other mask. |
 | `[signer can sign for the member]` | The Signer has no key for the member address, or the engine cannot reach it. |
 | `[signer pins the multisig]` | The Signer's policy for the member key pins another multisig or none (`allowedMultisig`), or the Signer is too old to say (upgrade it). |
+| `[signer allows the allowance]` | `SOLANA_MULTISIG_ALLOWANCE` is on and the Signer's policy for the member key does not set `allowSpendingLimit`. |
 | `[sender is the vault]` | The configured Sender is not the vault. |
 
 It only **warns** (in the log, then carries on) when the threshold is 1, when the threshold is higher than the number of voting members, when there is no rent collector or it is not the member key, and when the multisig's time lock is longer than `SOLANA_APPROVAL_DEADLINE_MS`. On success it logs `Solana multisig sender checks passed` with the multisig, vault and member.
@@ -291,6 +294,7 @@ The hosted service is `https://api.safe.global/tx-service/base` for Base and `..
 | `BASE_APPROVAL_DEADLINE_MS` | `259200000` (72 hours) | How long a proposal waits, counted from its creation. |
 | `BASE_APPROVAL_REWATCH_WINDOW_MS` | `2592000000` (30 days) | How long, counted from the timeout, the engine keeps reading a timed-out proposal ([after a timeout](#what-the-engine-does-and-does-not-do-after-a-timeout)). |
 | `BASE_SAFE_BUNDLE_LIMIT` | `50` | The most payments in one proposal (one MultiSend). A whole number from 1 to 300. |
+| `BASE_SAFE_ALLOWANCE` | `false` | `true` pays a Dispatch that fits the executor's spending limits without a vote. See [Pay within an allowance](#pay-within-an-allowance). |
 
 The Safe settings are an error in single mode, as on Solana. Known Assets work as usual: an ERC-20 Payment needs its token to be a Known Asset.
 
@@ -328,8 +332,9 @@ The worker refuses to start, printing `Safe sender startup checks failed (nothin
 | `[executor is a registered delegate]` | Step 4 was not done, or the registration expired. |
 | `[signer can sign for the executor]` | The Signer has no key for the executor, or cannot be reached. |
 | `[signer pins the Safe]` | The Signer's policy for the executor pins another Safe or none (`allowedSafe`), lacks `BASE_CHAIN_ID` in `chainIds`, or the Signer is too old to say (upgrade it). |
+| `[signer allows the allowance]` | `BASE_SAFE_ALLOWANCE` is on and the Signer's policy for the executor does not set `allowSpendingLimit`. |
 
-Warnings only: a threshold of 1, a guard, enabled modules, and a missing `BASE_SAFE_API_KEY`. Success logs `Safe sender checks passed`.
+Warnings only: a threshold of 1, a guard, enabled modules (Safe's allowance module only when the allowance is off), and a missing `BASE_SAFE_API_KEY`. Success logs `Safe sender checks passed`.
 
 ### One open proposal per Safe, and a whole-Dispatch queue
 
@@ -350,11 +355,109 @@ On Base Sepolia, a 2-of-3 Safe, a `local` executor, a Dispatch of 60 USDC paymen
 5. Send the USDC and some ETH to the Safe. `POST /v1/dispatch` with 60 payments. It becomes two proposals (50 and 10), queued in order.
 6. The owners see the first in the Safe app, check it (or run the verifier), and confirm. At two confirmations the engine simulates, then submits `execTransaction`. Then the second proposal appears.
 
+## Pay within an allowance
+
+A Multisig Sender normally needs a vote for every Dispatch. With an allowance, your Approvers set a limit once, such as 5,000 USDC a day, and the engine pays what fits it straight away. A Dispatch that does not fit waits for approval, as before. It is off by default, on each Sender, and nothing changes for a Sender that does not turn it on.
+
+The limit lives in the multisig, not in Dispatch: a Squads **spending limit**, or a Safe **spending limit** (its allowance module). The Approvers create, change and remove it with their own votes, and the chain refuses a payment that goes over it. The engine reads what is left, and has no way to set, raise or refill it.
+
+What the engine does with each Dispatch:
+
+1. It reads what is left of each limit, less its own payments that have not landed yet.
+2. If every payment in the Dispatch fits, it pays them now from the vault or the Safe. There is no proposal, and the items carry no `approval` block.
+3. If one payment does not fit, the whole Dispatch becomes proposals.
+4. If the limits cannot be read, or a payment is refused before it is sent, it goes to approval. It does not fail. This is the one case that can split a Dispatch: when the Signer refuses one of its transactions after others went out, or the worker stops partway, only the rest waits.
+
+### What an allowance gives away
+
+Read this with your Approvers before you turn it on.
+
+- **A stolen engine key can take the allowance, more than once.** Without an allowance that key can take nothing. With one, a thief can take what is left, and take it again after each refill until the Approvers remove the limit. A thief who acts at the end of one period and the start of the next gets two periods' worth within minutes. A one-time limit never refills.
+- **It skips the vote and the time lock.** A payment inside the limit does not wait for a Squads time lock.
+- **On Squads, removing the engine's key from the multisig does not stop it.** A spending limit keeps its own list of spenders. To stop the payments, remove the spending limit.
+- **The smallest limit that works is the right one.** Set it to a normal day's payouts. Name the recipients when you can: on Squads in the limit itself, where the chain enforces them, and on either chain in the Signer's policy.
+
+### How the two chains differ
+
+| | Squads on Solana | Safe on Base |
+| --- | --- | --- |
+| Limit | One token per limit, per 24 hours, 7 days or 30 days, or one time | One amount per token, refilled after a set number of minutes, or one time |
+| Allowed recipients | Can be listed in the limit, enforced by the chain | Not in the limit. The Signer's `allowedRecipients` can list them. |
+| Payments in one transaction | Up to 8, fewer when they do not fit Solana's size limit | 1 |
+| Network fees paid by | The member key, and the rent of any new recipient token account | The executor |
+
+### Give the engine's key a limit on Squads
+
+The Approvers do this in the Squads app. Its documentation lists spending limits as a feature of the Pro plan. The program itself has no such condition, so a limit made with the Squads SDK works too.
+
+1. In **Settings**, open **Spending limits** and select **Add spending limit**.
+2. Choose the account at vault index 0, the one the engine pays from.
+3. Set the token, the amount and the timeframe.
+4. As the spender, enter the **member key's** address (`SOLANA_MULTISIG_MEMBER_ADDRESS`).
+5. List the destinations if you know them. Use wallet addresses, not token accounts.
+6. Initiate it, and have the Approvers vote. The limit works once that proposal is executed.
+
+Make one limit for each token you pay in, SOL included. Editing a limit in the app replaces it with a new account and resets what was used.
+
+The engine finds the limits with the RPC call `getProgramAccounts`. Some providers refuse it, or serve it only on a paid plan, and then every Dispatch goes to approval. If yours does, name the limits' account addresses in `SOLANA_MULTISIG_SPENDING_LIMITS`, separated by commas. Update that setting each time a limit is edited, because its address changes.
+
+### Give the engine's key a limit on Safe
+
+The owners do this in the Safe app.
+
+1. In **Policies**, select **Add policy**, then **Spending limit**.
+2. Choose the Safe, and enter the **executor's** address (`BASE_SAFE_EXECUTOR_ADDRESS`) as the spender.
+3. Set the token, the amount and how often it resets. Add more tokens to the same spender as you need.
+4. Sign and execute it. The first limit also turns on Safe's allowance module for that Safe.
+
+The executor stays out of the owner list. The module counts a spender's payments in each token and refuses more after 65,534, so a Safe that reaches that needs a new executor key.
+
+### Turn it on
+
+It takes two settings, in two places, so one compromised or mistaken configuration does not skip a vote.
+
+First the Signer. Add `allowSpendingLimit` to the engine key's policy, beside the pin it already has, and name the recipients if you can. The per-transaction caps count these payments too:
+
+```json
+{
+  "0xExecutor…": {
+    "curve": "secp256k1",
+    "backend": "local",
+    "keyRef": "safe-executor",
+    "policy": {
+      "chainIds": [8453],
+      "allowedSafe": "0xYourSafe…",
+      "allowSpendingLimit": true,
+      "allowedRecipients": ["0xRecipient…"]
+    }
+  }
+}
+```
+
+For Squads it is the same two rules beside `allowedMultisig`. Then the engine, on the worker and the API:
+
+```
+SOLANA_MULTISIG_ALLOWANCE=true
+BASE_SAFE_ALLOWANCE=true
+```
+
+In a senders file, set `"allowance": true` on the Sender instead, with `"spendingLimits": ["<address>"]` on a Squads Sender to name its limits.
+
+Restart both. The worker refuses to start, with `[signer allows the allowance]`, when the engine's setting is on and the Signer's is not. `pnpm dispatch doctor` warns when the key has no limit or the limits cannot be read. The console's Senders & Keys page and [List Senders](../openapi.yaml#list-senders) show each limit, what is left and when it refills.
+
+### Stop it
+
+To stop the payments, the Approvers remove the limit in the Squads or Safe app. That holds even against a stolen key. Setting the engine's variable back to `false`, or removing `allowSpendingLimit` from the Signer's policy, stops this engine and this Signer only.
+
+### What has been tested
+
+The whole path (the API, the worker, a separate Signer and the chain) ran on Solana devnet, and on a local copy of Base Sepolia with its real Safe and allowance module contracts and a stand-in for Safe's hosted service. On each, a Dispatch inside the limit landed with no vote, and one with a payment over it waited as a whole and was paid after two votes. The chain refused an overspend on both, and on Squads a recipient that was not listed. Not tested: Safe's older allowance module (0.1.0), which some Safes on Base mainnet have, the two apps' own screens, and mainnet.
+
 ## For Approvers
 
 This section is for the people who vote. Send it to them.
 
-You never touch the engine or the Signer. You hold your own key in your own wallet, and you vote in the Squads app or the Safe app. The engine's key is not an Approver on either chain, and it cannot vote.
+You never touch the engine or the Signer. You hold your own key in your own wallet, and you vote in the Squads app or the Safe app. The engine's key is not an Approver on either chain, and it cannot vote. If you give that key a spending limit, it can pay within the limit without asking you, so read [What an allowance gives away](#what-an-allowance-gives-away) before you vote for one.
 
 ### What you do
 
@@ -443,7 +546,7 @@ Set the deadline in the environment, and restart the worker.
 
 ### Many small Dispatches mean many small proposals
 
-A proposal never mixes Dispatches, so that an Approver can check it against one caller's payment file. Every Dispatch therefore needs its own approvals, however small. A caller that sends a Dispatch per payment gets a proposal per payment. Tell your callers to batch small payments into fewer, larger Dispatches (up to 12 per proposal on Solana, 50 by default on Base), or use a Treasury with a hot Sender for that traffic.
+A proposal never mixes Dispatches, so that an Approver can check it against one caller's payment file. Every Dispatch therefore needs its own approvals, however small. A caller that sends a Dispatch per payment gets a proposal per payment. Tell your callers to batch small payments into fewer, larger Dispatches (up to 12 per proposal on Solana, 50 by default on Base), turn on an [allowance](#pay-within-an-allowance), or use a Treasury with a hot Sender for that traffic.
 
 ### Fund the multisig before the vote
 

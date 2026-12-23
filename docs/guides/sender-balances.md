@@ -139,9 +139,11 @@ The engine counts more than the payments, so leave a margin:
 - **On Base** each transaction's gas comes out of the Sender's ETH.
 - **For a Multisig Sender** the engine's own key, `memberKey` or `executor`, pays the fees and any Proposal rent, so check that balance too.
 
+If the Multisig Sender has an [allowance](./multisig.md#allowance), `multisig.allowance.limits` shows what is left of each limit. A run that fits goes out without a vote.
+
 ## 4. Check the Signer's key
 
-`signerKey` is what the Signer reported about the key the engine signs with: its `address`, its `curve`, and each pin its policy sets (`chainIds`, `allowedSafe`, `allowedMultisig`). The API never calls the Signer. The worker reads this when it starts and every five minutes after, and `readAt` says when it last did, so it can be up to five minutes behind a change to the Signer's policy.
+`signerKey` is what the Signer reported about the key the engine signs with: its `address`, its `curve`, and each pin its policy sets (`chainIds`, `allowedSafe`, `allowedMultisig`, and with an allowance `allowSpendingLimit` and `allowedRecipients`). The API never calls the Signer. The worker reads this when it starts and every five minutes after, and `readAt` says when it last did, so it can be up to five minutes behind a change to the Signer's policy.
 
 - Before the worker's first read, `signerKey` is `{ "status": "not_read_yet" }`.
 - A failed read is `{ "error": "...", "readAt": "..." }`. The error says the Signer has no key for this address, is too old to report a policy, or could not be reached.
@@ -150,6 +152,6 @@ For a Multisig Sender, the key should be pinned to the multisig: `allowedMultisi
 
 ## When a read fails
 
-A read that fails changes only its own field to `{ "error": "<reason>" }`, and the route still answers `200`. A balance or a multisig `threshold` carries an error code, such as `{ "error": "RPC_UNAVAILABLE" }`. The details go to the engine's log, never into the response, and no secret, key reference or token ever does.
+A read that fails changes only its own field to `{ "error": "<reason>" }`, and the route still answers `200`. A balance, a multisig `threshold` or its `allowance` carries an error code, such as `{ "error": "RPC_UNAVAILABLE" }`. The details go to the engine's log, never into the response, and no secret, key reference or token ever does.
 
 The API reads the chain itself and keeps the answer for 15 seconds, so polling this route costs at most one round of RPC reads per 15 seconds. A balance you read can be up to 15 seconds old.

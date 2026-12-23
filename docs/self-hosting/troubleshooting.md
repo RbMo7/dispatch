@@ -110,4 +110,6 @@ The console reads the same API with the token you sign in with, so the token mus
 
 **`GS013` in a log or error on Safe.** The inner transfers cannot succeed as built, usually because the Safe lacks the balance. The proposal can never succeed as it is. Fund the Safe, or have the owners reject it.
 
+**A Dispatch waits for approval although an allowance is on.** Look at `multisig.allowance` in [List Senders](../openapi.yaml#list-senders), or at the Sender in the console. Every payment in the Dispatch must fit what is left, in its own token, to a recipient the limit allows, or the whole Dispatch waits. The worker logs the reason: `dispatch does not fit the allowance`, `the allowance could not be read` or `the allowance could not pay this Dispatch`. An empty `limits` means the engine's key has no limit, or `SOLANA_MULTISIG_SPENDING_LIMITS` names one that was edited and so has a new address.
+
 **The multisig changed after startup.** The startup checks run once, when the worker starts. After you change the members, permissions or owners, restart the worker so they run again.

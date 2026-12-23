@@ -178,6 +178,8 @@ A policy is optional, but an address without one is signed for unconditionally, 
 - `maxTokenPerTransaction`. The most of each listed token one transaction may move, keyed by token contract (Base) or mint (Solana).
 - `allowedSafe` (Base only, needs `chainIds`). Pins the key to one Safe: it signs only that Safe's `execTransaction` and the matching `safeTransaction` typed data, and only as a delegatecall to MultiSendCallOnly with zero gas and refund fields. `allowedMultiSend` overrides the MultiSendCallOnly addresses (the defaults are Safe 1.4.1 and 1.3.0). Use it for a Safe's executor and delegate keys. The nested payments are not decoded; the owners' confirmation is the control.
 - `allowedMultisig` (Solana only). Pins the key to one Squads multisig: it signs only that multisig's `vaultTransactionCreate`, `proposalCreate`, `vaultTransactionExecute` and `vaultTransactionAccountsClose`, plus the ComputeBudget instructions that accompany them, with itself as fee payer. It refuses votes (approve, reject, cancel), config transactions and every other program. The nested payments are not decoded; the Approvers' vote is the control. If you also set `allowedDestinations`, list the Squads program in it.
+- `allowSpendingLimit` (only with `allowedSafe` or `allowedMultisig`). `true` lets the key also pay from the spending limit its multisig gave it, with no vote: `executeAllowanceTransfer` on Safe's allowance module, or Squads' `spendingLimitUse`, for the pinned account and this key only. Nobody votes on these payments, so the Signer does decode them, and the amount caps count them. Leave it out unless you use an [allowance](./multisig.md#pay-within-an-allowance).
+- `allowedRecipients` (only with `allowSpendingLimit`). The only addresses such a payment may go to. On Solana these are wallets, not token accounts. It does not restrict proposals, which the Approvers check.
 
 A misspelled rule, a bad address, or a bad amount stops the Signer at startup. Before you write a policy, know where it can surprise you:
 
@@ -185,14 +187,14 @@ A misspelled rule, a bad address, or a bad amount stops the Signer at startup. B
 - **A Bulk Call needs its aggregator and every item's target listed.** On Base, the aggregator contract and each call inside it must be in `allowedDestinations`.
 - **Bulk Call ERC-20 items count against the Sender's token cap.** They spend the aggregator's balance, not the Sender's, but the Signer sums every ERC-20 `transfer` in the transaction.
 - **Caps apply per transaction, so they cap a whole bundle.** The engine bundles several Payments into one transaction (one Bulk Call chunk on Base, up to a full message on Solana). A bundle whose total is over the cap is refused, even when each Payment is under it.
-- **Nothing limits totals across transactions.** There is no daily cap. A compromised engine can still send many transactions that are each within the policy. Keep only what you need in each Sender.
+- **Nothing in the Signer limits totals across transactions.** It has no daily cap. A compromised engine can still send many transactions that are each within the policy. Keep only what you need in each Sender. For a cap per day that the chain enforces, use a Multisig Sender with an [allowance](./multisig.md#pay-within-an-allowance).
 - **On Solana, `allowedDestinations` doesn't restrict recipients.** It lists programs. Cap the amounts to limit how much leaves.
 - **What the Signer can't read, it refuses.** With a policy set, it refuses bytes it can't decode, such as an unknown transaction type or malformed calldata. It also refuses any call to a capped token that it can't count, such as `approve`. The refusal names what it couldn't read.
 - **An allowed contract is trusted with whatever it does next.** The Signer reads the transaction's own call and every call inside `aggregate3Value`. Whatever a listed contract does after that, the policy never sees. List only contracts you trust that far.
 
 ### Keys for a Multisig Sender
 
-A Multisig Sender (Squads on Solana, Safe on Base) needs one more key behind the Signer: the engine's own, which proposes and executes but can never approve. It is an ordinary key on any backend, with a policy that pins it to one multisig with `allowedMultisig` or one Safe with `allowedSafe`, as above. Setting up the multisig, the key's permissions and the delegate registration is in [Set up a multisig Sender](./multisig.md). The Signer's own startup does not check that the multisig's members or the Safe's owners exclude the key. The engine checks that when it starts.
+A Multisig Sender (Squads on Solana, Safe on Base) needs one more key behind the Signer: the engine's own, which proposes and executes but can never approve. It is an ordinary key on any backend, with a policy that pins it to one multisig with `allowedMultisig` or one Safe with `allowedSafe`, as above. With `allowSpendingLimit` it can also pay within a limit the Approvers gave it. Setting up the multisig, the key's permissions and the delegate registration is in [Set up a multisig Sender](./multisig.md). The Signer's own startup does not check that the multisig's members or the Safe's owners exclude the key. The engine checks that when it starts.
 
 ## 5. Create the bearer token
 
@@ -304,7 +306,7 @@ curl -s "http://dispatch-signer:8421/keys/0x1Dd9661FAb2d82731E033c21C46BA009633b
 {"address":"0x1Dd9661FAb2d82731E033c21C46BA009633bf558","curve":"secp256k1"}
 ```
 
-The answer carries only `address`, `curve`, `chainIds`, `allowedSafe` and `allowedMultisig`, each present only when the policy sets it. Never a key, a key reference, or any other part of the policy (recipients, limits, MultiSend lists). EVM addresses come back lowercase, as the policy stores them. A wrong token is `401`. An address the config doesn't hold is `404 no key for address …`. A Signer too old to have this route answers `404 not found` for it, and the engine refuses to start against it: upgrade the Signer. This check guards against a misconfigured policy. It does not defend against a compromised Signer, which could report anything. The real control is the Signer refusing at `/sign`.
+The answer carries only `address`, `curve`, `chainIds`, `allowedSafe`, `allowedMultisig`, `allowSpendingLimit` and `allowedRecipients`, each present only when the policy sets it. Never a key, a key reference, or any other part of the policy (destinations, amount caps, MultiSend lists). EVM addresses come back lowercase, as the policy stores them. A wrong token is `401`. An address the config doesn't hold is `404 no key for address …`. A Signer too old to have this route answers `404 not found` for it, and the engine refuses to start against it: upgrade the Signer. This check guards against a misconfigured policy. It does not defend against a compromised Signer, which could report anything. The real control is the Signer refusing at `/sign`.
 
 ## 9. Read the audit log
 
@@ -356,6 +358,7 @@ When a Call's first signing fails, the Call is `FAILED` with a structured error 
 | `signer responded with 401` | `SIGNER_AUTH_TOKEN` differs between the worker and the Signer, or the worker has none. |
 | `signer responded with 404` | The Sender address is not in the Signer's config. |
 | `signer responded with 500` | The backend failed. The Signer's audit line for the request has the reason. |
+| `[signer allows the allowance]` at startup | The engine's allowance is on, and this key's policy does not set `allowSpendingLimit`. Set it and restart the Signer, or turn the allowance off. |
 | `[signer pins the multisig]` or `[signer pins the Safe]` at startup | The Signer's policy for the engine's key pins a different account, none, or (Base) lacks the chain. Fix `allowedMultisig`, or `allowedSafe` and `chainIds`, for that key. An "older Signer" message means upgrade the Signer. |
 | `signer responded with 400` | The Signer could not parse the request. The usual cause is an engine and a Signer from different versions of the contract. Upgrade them together. The audit line has the error. |
 | `signer responded with 403` | Something in front of the Signer, such as a proxy, refused the request. A policy refusal always has the Signer's reason and is reported as `SIGNER_REFUSED` instead. |
