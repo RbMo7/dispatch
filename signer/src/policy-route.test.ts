@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 import { PublicKey } from '@solana/web3.js';
@@ -19,6 +19,10 @@ const solana = new PublicKey(randomBytes(32)).toBase58();
 const withAllowance = new PublicKey(randomBytes(32)).toBase58();
 const recipient = new PublicKey(randomBytes(32)).toBase58();
 const multisig = new PublicKey(randomBytes(32)).toBase58();
+const paysFromLists = new PublicKey(randomBytes(32)).toBase58();
+const listKey = generateKeyPairSync('ed25519')
+  .publicKey.export({ format: 'der', type: 'spki' })
+  .toString('base64');
 const safe = privateKeyToAccount(toHex(randomBytes(32))).address;
 
 /** A backend that must never be asked to sign: reading a policy is not a signature. */
@@ -61,6 +65,12 @@ const keyring: Keyring = new Map(
           allowSpendingLimit: true,
           allowedRecipients: [recipient],
         },
+      },
+      [paysFromLists]: {
+        curve: 'ed25519',
+        backend: 'keyfile',
+        keyRef: SEED_MARKER,
+        policy: { requireSignedPayments: [listKey], maxFeePerTransaction: '10000' },
       },
     }).values(),
   ].map((entry) => [lookupKey(entry.curve, entry.address), { entry, backend }]),
@@ -129,6 +139,15 @@ describe('GET /keys/{address}/policy (ADR-0055)', () => {
       allowedMultisig: multisig,
       allowSpendingLimit: true,
       allowedRecipients: [recipient],
+    });
+  });
+
+  it('says whose signature a payment list needs, and the fee cap (ADR-0070)', async () => {
+    expect(await (await read(paysFromLists)).json()).toEqual({
+      address: paysFromLists,
+      curve: 'ed25519',
+      maxFeePerTransaction: '10000',
+      requireSignedPayments: [listKey],
     });
   });
 

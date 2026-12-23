@@ -540,6 +540,18 @@ export function parseDetail(value: unknown, names: AssetNames = bySymbol): Dispa
       ? {}
       : { retryPolicy: boolean(json.retryPolicy, 'retryPolicy') }),
     bulkCall: json.bulkCall === undefined ? null : bulkCall(json.bulkCall, 'bulkCall'),
+    signedPayments:
+      json.signedPayments === undefined
+        ? null
+        : signedPayments(json.signedPayments, 'signedPayments'),
+  };
+}
+
+function signedPayments(value: unknown, path: string) {
+  const json = object(value, path);
+  return {
+    issuedAt: date(json.issuedAt, `${path}.issuedAt`),
+    expiresAt: date(json.expiresAt, `${path}.expiresAt`),
   };
 }
 
@@ -753,6 +765,7 @@ function signerKey(value: unknown, path: string): SignerKey {
     chainIds: json.chainIds === undefined ? [] : list(json.chainIds, `${path}.chainIds`, integer),
     allowedSafe: nullableString(json.allowedSafe, `${path}.allowedSafe`),
     allowedMultisig: nullableString(json.allowedMultisig, `${path}.allowedMultisig`),
+    signedPaymentsOnly: json.requireSignedPayments !== undefined,
     readAt: string(json.readAt, `${path}.readAt`),
   };
 }

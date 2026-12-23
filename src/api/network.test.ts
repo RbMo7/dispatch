@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { baseNetwork, solanaNetwork } from './network.js';
+import { baseNetwork, networkId, solanaNetwork } from './network.js';
 
 describe('baseNetwork', () => {
   it.each([
@@ -21,5 +21,19 @@ describe('solanaNetwork', () => {
     [undefined, 'unknown'],
   ])('names genesis hash %s as %s', (genesisHash, network) => {
     expect(solanaNetwork(genesisHash)).toBe(network);
+  });
+});
+
+describe('networkId', () => {
+  it.each([
+    [baseNetwork(8453), 'eip155:8453'],
+    [baseNetwork(84532), 'eip155:84532'],
+    [baseNetwork(31337), 'eip155:31337'],
+    ['mainnet-beta' as const, 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'],
+    ['devnet' as const, 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'],
+    ['testnet' as const, 'solana:4uhcVJyU9pJkvQyS88uRDiswHXSCkY3z'],
+    ['unknown' as const, undefined],
+  ])('names %j as %s', (network, id) => {
+    expect(networkId(network)).toBe(id);
   });
 });

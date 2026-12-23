@@ -52,14 +52,15 @@ A Relay Dispatch's one status can be any item status except `awaiting_approval`,
 
 `failed` means the payment did not happen and will not happen. Sending it again is safe.
 
-`abandoned` means nobody knows yet. Two cases produce it:
+`abandoned` means check before you pay again. Three cases produce it:
 
 - **A Base transaction that never got an answer.** After 15 minutes with no outcome, the engine stops waiting. With [Retry Policy](#retry-policy-and-stuck-transactions) on, it first tries higher fees, and abandons only once it cannot raise them any more. The transaction stays valid and may still be mined, so the engine keeps checking it at a low rate for a while and reports it if it lands.
 - **A multisig Proposal nobody decided on by its deadline.** The error code is `APPROVAL_TIMEOUT`. An Approver may still approve it and someone else may execute it. The engine keeps reading the Proposal for 30 days after the deadline, and moves the item to `confirmed` or `failed` once if it sees an outcome. [Pay from a multisig](./guides/multisig.md#after-a-timeout) has the details.
+- **A [signed payment](./guides/signed-payments.md) the chain already has a transaction for.** The error code is `ALREADY_SENT`, and `message` names the transaction. The engine had lost track of it, for example after a restored database backup, and the Signer refused to sign another.
 
 A late outcome reaches you only through `GET /v1/dispatch/{id}` and the engine's logs.
 
-Solana transactions are never `abandoned`. A Solana blockhash expires at a known block height, so the engine can prove a transaction can never land. It then sends a fresh one, up to 3 times, and after that the item is `failed`.
+A Solana transaction is never `abandoned` for want of an answer. A Solana blockhash expires at a known block height, so the engine can prove a transaction can never land. It then sends a fresh one, up to 3 times, and after that the item is `failed`.
 
 ## `broadcasting` covers an unknown send
 

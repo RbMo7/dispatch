@@ -678,6 +678,52 @@ describe('the flow of one Dispatch', () => {
     );
   });
 
+  it('says the chain already has a payment, not that it timed out', () => {
+    const paid = {
+      status: 'abandoned',
+      transactionHash: null,
+      error: { code: 'ALREADY_SENT', message: `signer: it was already sent as ${H_AA}` },
+    };
+    const run = (items: object[]) =>
+      dispatchFlow(
+        load(
+          {
+            mode: 'managed',
+            chain: 'base',
+            status: 'failed',
+            createdAt: '2026-10-31T10:00:00.000Z',
+            itemCount: items.length,
+            totals: [{ asset: 'USDC', decimals: 6, amount: '15000000' }],
+          },
+          {
+            mode: 'managed',
+            status: 'failed',
+            signedPayments: {
+              issuedAt: '2026-10-31T09:59:00.000Z',
+              expiresAt: '2026-11-01T09:59:00.000Z',
+            },
+            items,
+            timeline: [
+              { at: '2026-10-31T10:00:00.000Z', kind: 'created' },
+              { at: '2026-10-31T10:00:01.000Z', kind: 'claimed' },
+              {
+                at: '2026-10-31T10:00:02.000Z',
+                kind: 'abandoned',
+                hash: null,
+                items: items.map((_, i) => i),
+                error: paid.error,
+              },
+            ],
+          },
+        ),
+        clock('2026-10-31T11:00:00Z'),
+      );
+    expect(titled(run([usdc('15000000', paid)]), 'Abandoned').detail).toContain(H_AA);
+    expect(branches(run([usdc('7500000', paid), usdc('7500000', paid)]))[0]!.detail).toBe(
+      'The chain already has a transaction for each of these. Look them up before sending them again.',
+    );
+  });
+
   it('abandons a Proposal nobody decided on, and says it may still be executed', () => {
     const chainRef = {
       kind: 'safe',

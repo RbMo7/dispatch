@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -245,6 +245,46 @@ describe('buildSigner with the local backend', () => {
     await expect(buildSigner(env({}))).resolves.toBeDefined();
     vi.restoreAllMocks();
   });
+});
+
+describe('buildSigner with requireSignedPayments (ADR-0070)', () => {
+  const listKey = generateKeyPairSync('ed25519')
+    .publicKey.export({ format: 'der', type: 'spki' })
+    .toString('base64');
+  const policy = { requireSignedPayments: [listKey], maxFeePerTransaction: '1' };
+  const config = writeJson({
+    [EVM]: { curve: 'secp256k1', backend: 'keyfile', keyRef: 'dev-sender', policy },
+    [SOLANA]: { curve: 'ed25519', backend: 'keyfile', keyRef: 'dev-sender', policy },
+  });
+  const record = () =>
+    path.join(mkdtempSync(path.join(tmpdir(), 'signer-record-')), 'new-dir', 'record.sqlite');
+  const complete = (overrides: Record<string, string | undefined> = {}) =>
+    env({
+      SIGNER_CONFIG: config,
+      SIGNER_RECORD: record(),
+      SIGNER_BASE_RPC_URL: 'http://127.0.0.1:1',
+      SIGNER_SOLANA_RPC_URL: 'http://127.0.0.1:1',
+      ...overrides,
+    });
+
+  it('starts, and makes the record', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const file = record();
+    await expect(buildSigner(complete({ SIGNER_RECORD: file }))).resolves.toBeDefined();
+    expect(existsSync(file)).toBe(true);
+    vi.restoreAllMocks();
+  });
+
+  it.each(['SIGNER_RECORD', 'SIGNER_BASE_RPC_URL', 'SIGNER_SOLANA_RPC_URL'])(
+    'refuses to start without %s',
+    async (name) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await expect(buildSigner(complete({ [name]: undefined }))).rejects.toThrow(
+        `${name} is required by policy.requireSignedPayments`,
+      );
+      vi.restoreAllMocks();
+    },
+  );
 });
 
 describe('the signer process', () => {

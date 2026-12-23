@@ -172,6 +172,8 @@ You cannot choose the route, and a Dispatch can wait even though it is under the
 
 `amount` is the whole limit for one period and `remaining` is what is left of it, both in the smallest unit. `resetsAt` is when it next refills, or `null` for a limit that never does. `recipients` lists the only addresses it may pay, or is `null` for any. A payment to anyone else waits for approval.
 
+The operator can also make the engine's key pay from the allowance only what [your own system signed](./signed-payments.md). A Dispatch without a signed list then waits for votes, however small.
+
 An allowance payment can fail like any other sent transaction. If one expires on Solana before it lands and the limit no longer covers it, the item is `failed` with `CHAIN_REJECTED`. Nothing was paid, so you can send it again.
 
 ## Follow a Proposal in the timeline

@@ -29,6 +29,8 @@ export interface SignerKey {
   chainIds: number[];
   allowedSafe: string | null;
   allowedMultisig: string | null;
+  /** ADR-0070: it pays only from a list of payments the caller signed. */
+  signedPaymentsOnly: boolean;
   /** When the worker last read the key from the Signer (ADR-0059). */
   readAt: string;
 }

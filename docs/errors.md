@@ -72,6 +72,9 @@ Branch on `code` when the body has one of the [error codes](#error-codes) below.
 | `CHAIN_NOT_ENABLED` | `400` | The `chain` is valid but not in the engine's `ENABLED_CHAINS`. | Use an enabled chain. [List Senders](./openapi.yaml#list-senders) shows them. |
 | `UNKNOWN_SENDER` | `400` | The request's `sender`, or a list's `sender` filter, names a Sender the chain does not have. | Use a name [List Senders](./openapi.yaml#list-senders) shows. |
 | `SENDER_REQUIRED` | `400` | A Managed Dispatch names no `sender` on a chain whose senders file names no default. | Name the Sender with `sender`. |
+| `SIGNED_PAYMENTS_REQUIRED` | `400` | The Sender pays only from a list your own system signed, and the request has `items`. | [Sign the payments](./guides/signed-payments.md) and send them as `signedPayments`. |
+| `INVALID_SIGNED_PAYMENTS` | `400` | The `signedPayments` list cannot be used: it is malformed, expired, for another Sender or network, has another id than the `Idempotency-Key`, or is not signed by a key the Signer accepts. | Read `message`, fix the list and sign it again. |
+| `ALREADY_SENT` | An item, `abandoned` | Signed payments only. The chain already has a transaction for this payment, one the engine had lost track of, for example after a restored database backup. `message` names it. | Look the transaction up on the chain. If it paid, you are done. If it reverted, sign the payment again under a new id. |
 | `NONCE_ALREADY_USED` | An item, `failed` | Base only. Another sender keeps using the Sender's wallet: each time the engine sent the payment, its nonce had already been used by someone else, and the engine sent it again at a fresh nonce, 3 times. Nothing was paid. A single taken nonce is not an error: the engine sends the payment again by itself, and the item's timeline shows it. | Stop whatever else sends from the Sender, or give this engine a Sender of its own, then send again. One engine per Sender. |
 | `APPROVAL_REJECTED` | An item, `failed` | Multisig only. The Approvers rejected or cancelled the Proposal before its deadline, or it went stale. A Safe whose nonce was taken by a different transaction counts as rejected. It is definite: `transactionHash` is `null` and nothing was paid. | Send it again only if the Approvers want it. |
 | `APPROVAL_TIMEOUT` | An item, `abandoned` | Multisig only. Nobody decided on the Proposal by its deadline. The Proposal may still be approved and executed by someone else. | Check the multisig before you send the payment again, or it may happen twice. |
@@ -88,7 +91,7 @@ Branch on `code` when the body has one of the [error codes](#error-codes) below.
 | `INVALID_IDL` | `400` | Registering a Solana program: the IDL is not JSON, uses a type it never defines, uses generics, or names another program. | Use the Anchor IDL your build wrote for this program. |
 | `CONTRACT_EXISTS` | `409` | Registering or enabling a contract whose address already has an enabled registration. | Disable the old registration with `PATCH /v1/contracts/{id}`, then add the new one. |
 
-The engine has one more code, `ALREADY_KNOWN`, which it never reports. It means the node already had the exact bytes, so the item stays `broadcasting` until it resolves.
+The engine has two more codes that it never reports. `ALREADY_KNOWN` means the node already had the exact bytes, so the item stays `broadcasting` until it resolves. `SIGNER_NOT_YET` means the Signer will not sign a payment from a signed list again while an earlier transaction for it may still land, so the engine asks again later.
 
 ## What `chainDetail` holds
 

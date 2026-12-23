@@ -10,18 +10,42 @@ import {
 } from '@solana/spl-token';
 import { Connection, Keypair, PublicKey, SystemProgram, Transaction } from '@solana/web3.js';
 import { createPublicClient, encodeFunctionData, http } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 
 import { castVote } from '../../src/chain-handler/solana/test-support/squads-e2e-fixtures.js';
-import { type Assets, BASE_CHAIN_ID, BASE_RPC_URL, SOLANA_RPC_URL } from './config.js';
+import {
+  type Assets,
+  BASE_CHAIN_ID,
+  BASE_RPC_URL,
+  SIGNED_ALLOWANCE,
+  SOLANA_RPC_URL,
+} from './config.js';
 import { FLOW_VAULT_ABI } from './contracts.js';
 import { type DispatchView, type EngineApi, SETTLED } from './engine-api.js';
 import { confirmSafeTx, type Multisigs, safeKeys, squadsKeys } from './multisig.js';
 import { EXTRA_TOKEN } from './prepare.js';
+import {
+  baseAttacks,
+  baseReplay,
+  type ListedPayment,
+  NETWORK,
+  replayUntilSettled,
+  runAttacks,
+  type SignerTarget,
+  signPayments,
+  solanaAttacks,
+  solanaReplay,
+  type Theft,
+} from './signed-payments.js';
 
 export type Wallets = {
-  solana: { payouts: string; refunds: string; relay: Keypair };
-  base: { payouts: `0x${string}`; refunds: `0x${string}`; relayKey: `0x${string}` };
+  solana: { payouts: string; refunds: string; signed: string; relay: Keypair };
+  base: {
+    payouts: `0x${string}`;
+    refunds: `0x${string}`;
+    signed: `0x${string}`;
+    relayKey: `0x${string}`;
+  };
 };
 
 export type FlowContext = {
@@ -34,6 +58,8 @@ export type FlowContext = {
   wallets: Wallets;
   /** The RPC proxy's control URL, when the engine's RPCs go through it; rows 9 and 10 need it. */
   proxyUrl: string | null;
+  /** The Signer as the engine's server reaches it, for row 18 to attack; null for an engine the run did not start. */
+  signer: SignerTarget | null;
   /** A blockhash captured when the run started, old enough by row 10 to have expired. */
   staleBlockhash: { blockhash: string; lastValidBlockHeight: number };
   key: (label: string) => string;
@@ -80,6 +106,20 @@ async function settle(ctx: FlowContext, label: string, body: unknown): Promise<S
   return { label, dispatchId, view: await ctx.api.waitUntil(dispatchId, settled) };
 }
 
+/** Submits a payment list the company signed, under its id, and waits for it to end. */
+async function settleSigned(
+  ctx: FlowContext,
+  label: string,
+  from: { chain: 'solana' | 'base'; sender: string; address: string },
+  payments: ListedPayment[],
+): Promise<Shot & { list: string }> {
+  const id = ctx.key(label);
+  const list = signPayments({ id, network: NETWORK[from.chain], sender: from.address, payments });
+  const { chain, sender } = from;
+  const dispatchId = await ctx.api.submit(id, { chain, sender, signedPayments: list });
+  return { label, dispatchId, list, view: await ctx.api.waitUntil(dispatchId, settled) };
+}
+
 function summarize(shot: Shot): string {
   const items = (shot.view.items ?? [])
     .map((i, n) => `#${n} ${i.status}${i.error ? ` ${i.error.code}` : ''}`)
@@ -117,9 +157,11 @@ async function allowanceRow(
   ctx: FlowContext,
   row: {
     chain: 'solana' | 'base';
+    /** The vault or the Safe, which a signed list names as its sender. */
+    address: string;
     recipient: string;
     native: { asset: string; amount: string };
-    token: { asset: string; amount: string; overLimit: string };
+    token: { asset: string; address: string; amount: string; overLimit: string };
     /** Casts the votes a Proposal needs, and names it. */
     approve: (view: DispatchView) => Promise<string>;
   },
@@ -130,11 +172,21 @@ async function allowanceRow(
     asset,
     amount,
   });
-  const inside = await settle(ctx, `${row.chain}-allowance-inside`, {
-    chain: row.chain,
-    sender: 'treasury',
-    items: [pay(row.native), pay(row.token)],
-  });
+  const inside = SIGNED_ALLOWANCE
+    ? await settleSigned(
+        ctx,
+        `${row.chain}-allowance-inside`,
+        { chain: row.chain, sender: 'treasury', address: row.address },
+        [
+          { recipient: row.recipient, ...row.native },
+          { recipient: row.recipient, asset: row.token.address, amount: row.token.amount },
+        ],
+      )
+    : await settle(ctx, `${row.chain}-allowance-inside`, {
+        chain: row.chain,
+        sender: 'treasury',
+        items: [pay(row.native), pay(row.token)],
+      });
   if (inside.view.status !== 'confirmed' || approvalOf(inside.view))
     throw new Error(`the payment inside the allowance: ${summarize(inside)}`);
 
@@ -689,9 +741,15 @@ export const FLOWS: Flow[] = [
       };
       return allowanceRow(ctx, {
         chain: 'solana',
+        address: ctx.multisigs.squads.vault,
         recipient: ctx.wallets.solana.payouts,
         native: { asset: 'SOL', amount: '500000' },
-        token: { asset: 'FSPL', amount: '400000', overLimit: '2500000' },
+        token: {
+          asset: 'FSPL',
+          address: ctx.assets.solana.splMint,
+          amount: '400000',
+          overLimit: '2500000',
+        },
         async approve(view) {
           const index = approvalOf(view)!.chainRef.transactionIndex!;
           for (const voter of keys.voters.slice(0, 2))
@@ -710,15 +768,161 @@ export const FLOWS: Flow[] = [
       const { owners } = safeKeys();
       return allowanceRow(ctx, {
         chain: 'base',
+        address: ctx.multisigs.safe.safe,
         recipient: ctx.wallets.base.payouts,
         native: { asset: 'ETH', amount: '500000000000' },
-        token: { asset: 'FLOW', amount: '400000', overLimit: '2500000' },
+        token: {
+          asset: 'FLOW',
+          address: ctx.assets.base.token,
+          amount: '400000',
+          overLimit: '2500000',
+        },
         async approve(view) {
           const { safeTxHash } = approvalOf(view)!.chainRef;
           for (const owner of owners.slice(0, 2)) await confirmSafeTx(owner, safeTxHash!);
           return `safeTxHash ${safeTxHash}`;
         },
       });
+    },
+  },
+  {
+    row: '17',
+    title: 'Signed payments: a key that pays only what the company signed for, on each chain',
+    async run(ctx) {
+      const { solana: onSolana, base: onBase } = ctx.wallets;
+      const fund = (recipient: string, native: [string, string], tokens: string[]) => [
+        { type: 'payment', recipient, asset: native[0], amount: native[1] },
+        ...tokens.map((asset) => ({ type: 'payment', recipient, asset, amount: '1000000' })),
+      ];
+      const lamports = BigInt(await solana.getBalance(new PublicKey(onSolana.signed)));
+      const wei = await base.getBalance({ address: onBase.signed });
+      const funded = [
+        await settle(ctx, 'fund-signed-sol', {
+          chain: 'solana',
+          items: fund(
+            onSolana.signed,
+            ['SOL', topUp(lamports, 20_000_000n, 1_000_000n)],
+            ['FSPL', 'F22'],
+          ),
+        }),
+        await settle(ctx, 'fund-signed-base', {
+          chain: 'base',
+          items: fund(
+            onBase.signed,
+            ['ETH', topUp(wei, 200_000_000_000_000n, 1_000_000_000_000n)],
+            ['FLOW'],
+          ),
+        }),
+      ];
+
+      const notes = funded.map(summarize);
+      const dispatches: Shot[] = [];
+      for (const { chain, address, recipient, assets } of [
+        {
+          chain: 'solana' as const,
+          address: onSolana.signed,
+          recipient: onSolana.payouts,
+          assets: ['SOL', ctx.assets.solana.splMint, ctx.assets.solana.token2022Mint],
+        },
+        {
+          chain: 'base' as const,
+          address: onBase.signed,
+          recipient: onBase.payouts,
+          assets: ['ETH', ctx.assets.base.token],
+        },
+      ]) {
+        const unsigned = await ctx.api.call('POST', '/v1/dispatch', {
+          key: ctx.key(`${chain}-unsigned`),
+          body: {
+            chain,
+            sender: 'signed',
+            items: [{ type: 'payment', recipient, asset: assets[0], amount: '1000000' }],
+          },
+        });
+        if (unsigned.body.code !== 'SIGNED_PAYMENTS_REQUIRED')
+          throw new Error(`an unsigned request: ${JSON.stringify(unsigned)}`);
+        const shot = await settleSigned(
+          ctx,
+          `${chain}-signed`,
+          { chain, sender: 'signed', address },
+          assets.map((asset) => ({ recipient, asset, amount: '1000000' })),
+        );
+        if (shot.view.status !== 'confirmed') throw new Error(summarize(shot));
+        const again = await ctx.api.submit(ctx.key(shot.label), {
+          chain,
+          sender: 'signed',
+          signedPayments: shot.list,
+        });
+        if (again !== shot.dispatchId) throw new Error(`a repeat made a second Dispatch ${again}`);
+        dispatches.push(shot);
+        notes.push(`${chain}, unsigned: ${unsigned.status} ${String(unsigned.body.code)}`);
+        notes.push(summarize(shot));
+      }
+      return { dispatches, pages: [{ name: 'senders', path: '/console/senders' }], notes };
+    },
+  },
+  {
+    row: '18',
+    title: 'A hacked engine: with its Signer token and a real signed list, it still cannot steal',
+    async run(ctx) {
+      if (!ctx.signer)
+        throw new Skip('the run did not start this engine, so it has no Signer token');
+      const notes: string[] = [];
+      const dispatches: Shot[] = [];
+
+      const attack = async (
+        chain: 'solana' | 'base',
+        payment: ListedPayment,
+        sender: string,
+        attacker: string,
+        attacksWith: (theft: Theft) => Promise<string[]>,
+        replay: (theft: Theft) => Promise<string[]>,
+        attackerBalance: () => Promise<bigint>,
+      ) => {
+        const id = ctx.key(`${chain}-after-attack`);
+        const list = signPayments({ id, network: NETWORK[chain], sender, payments: [payment] });
+        const { recipient, amount } = payment;
+        const theft = { signer: ctx.signer!, sender, recipient, attacker, amount, list };
+        for (const line of await attacksWith(theft)) notes.push(`${chain}: ${line}`);
+
+        // The attacks used nothing up: the list still pays, once, through the honest engine.
+        const dispatchId = await ctx.api.submit(id, {
+          chain,
+          sender: 'signed',
+          signedPayments: list,
+        });
+        const view = await ctx.api.waitUntil(dispatchId, settled);
+        const shot: Shot = { label: `${chain}-after-attack`, dispatchId, view };
+        dispatches.push(shot);
+        notes.push(summarize(shot));
+        if (view.status !== 'confirmed') throw new Error(notes.join('\n'));
+        for (const line of await replay(theft)) notes.push(`${chain}: ${line}`);
+        const stolen = await attackerBalance();
+        if (stolen !== 0n) throw new Error(`the attacker has ${stolen}`);
+        notes.push(`${chain}: the attacker ${attacker} has 0`);
+      };
+
+      const thief = Keypair.generate().publicKey;
+      await attack(
+        'solana',
+        { recipient: ctx.wallets.solana.payouts, asset: 'SOL', amount: '1000000' },
+        ctx.wallets.solana.signed,
+        thief.toBase58(),
+        async (theft) => runAttacks(await solanaAttacks(solana, theft)),
+        (theft) => replayUntilSettled(solanaReplay(solana, theft), 6 * 60_000),
+        async () => BigInt(await solana.getBalance(thief)),
+      );
+      const baseThief = privateKeyToAccount(generatePrivateKey()).address;
+      await attack(
+        'base',
+        { recipient: ctx.wallets.base.payouts, asset: 'ETH', amount: WEI_SMALL },
+        ctx.wallets.base.signed,
+        baseThief,
+        (theft) => runAttacks(baseAttacks(base, ctx.assets.base.token, theft)),
+        (theft) => replayUntilSettled(baseReplay(base, theft), 30 * 60_000),
+        () => base.getBalance({ address: baseThief }),
+      );
+      return { dispatches, notes };
     },
   },
   {

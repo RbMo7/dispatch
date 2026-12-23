@@ -1,6 +1,6 @@
 # Live flow coverage
 
-A repeatable run that drives each kind of Dispatch through a real engine on Solana devnet and Base Sepolia, and saves console screenshots of every Dispatch's Flow, Items and Details. It covers every row of the Live flow coverage table in `.scratch/flow-coverage/spec.md`, 1 to 14, including a Squads multisig and a Safe the run creates, and the two allowance flows of `.scratch/spending-allowance/spec.md`, 15 and 16.
+A repeatable run that drives each kind of Dispatch through a real engine on Solana devnet and Base Sepolia, and saves console screenshots of every Dispatch's Flow, Items and Details. It covers every row of the Live flow coverage table in `.scratch/flow-coverage/spec.md`, 1 to 14, including a Squads multisig and a Safe the run creates, the two allowance flows of `.scratch/spending-allowance/spec.md`, 15 and 16, and the two signed payment flows of `.scratch/signed-payments/spec.md`, 17 and 18.
 
 It spends testnet funds. Run it by hand, never in CI.
 
@@ -32,9 +32,11 @@ Then `multisig.ts` creates the two Multisig Senders once and caches them in `mul
 
 Both also give the engine's key an allowance: a daily spending limit in the native asset and one in the test token, which on Squads may pay only the `payouts` wallet. The multisig's own members vote each one in. The `treasury` Senders have `allowance` on, with the Squads limits named in `spendingLimits`, and the Signer policies set `allowSpendingLimit`, with `allowedRecipients` on the Safe's. Rows 11 and 12 pay the `refunds` wallet, which neither allowance may pay, so they still wait for votes.
 
-Every multisig key is a throwaway in `keys/`. Each chain has three Senders: `payouts` (the funded keys, the default), `refunds` (a key the run makes and funds through the engine) and `treasury` (the multisig, with its Approvers named). The dev Signer holds the multisig keys under the `allowedMultisig` and `allowedSafe` policies the engine's pin check reads. Row 11's Proposals time out 3 minutes after they are created (`FLOWS_SQUADS_DEADLINE_MS`), so the run can watch one do it.
+Every multisig key is a throwaway in `keys/`. Each chain has four Senders: `payouts` (the funded keys, the default), `refunds` (a key the run makes and funds through the engine), `treasury` (the multisig, with its Approvers named) and `signed` (a key whose Signer policy has `requireSignedPayments`, funded by row 17). The dev Signer holds the multisig keys under the `allowedMultisig` and `allowedSafe` policies the engine's pin check reads. Row 11's Proposals time out 3 minutes after they are created (`FLOWS_SQUADS_DEADLINE_MS`), so the run can watch one do it.
 
 The hosted Safe Transaction Service allows 2 requests a second without an API key, so `up` starts the worker only once the API answers: both run the Safe Sender's startup checks.
+
+The key that signs payment lists is made once, in `keys/company.pem`; the Signer's policy gets its public half. The Signer keeps its record in `signer-record.sqlite` and reads both chains with the same RPC URLs as the engine, which a real deployment should not do. `FLOWS_SIGNED_ALLOWANCE=1`, set for both `up` and `run.ts`, turns the rule on for the two `treasury` keys as well, and rows 15 and 16 then send signed lists.
 
 For someone watching the console while it runs, `FLOWS_PACE_MS=20000` leaves each row's end state, and the held Dispatch in row 13, on screen for 20 seconds, and `FLOWS_LIVE_LOG=<file>` appends a line for each row and each Dispatch submitted, with its id.
 
@@ -71,6 +73,8 @@ To run against another engine, skip `local-engine.ts` and set `FLOWS_ENGINE_URL`
 | 12 | Safe multisig | `treasury` pays ETH and `FLOW`; the engine proposes as the delegate, one owner confirms through the service, the console is photographed at 1 of 2, a second confirms and the engine executes |
 | 15 | Squads allowance | A Dispatch inside the spending limits confirms with no Proposal; one with an item over them waits as a whole, gets two votes and executes |
 | 16 | Safe allowance | The same through Safe's allowance module, one transaction per payment |
+| 17 | Signed payments | `payouts` funds `signed` on each chain. An ordinary payment from `signed` is refused with `SIGNED_PAYMENTS_REQUIRED`; the same payments, sent as a signed list, confirm |
+| 18 | A hacked engine | With the Signer's token and a real signed list, the run asks the Signer directly to pay a stranger, change the amount, add a payment, use a forged list, burn the balance on fees and, on Base, approve a spender. Every one is refused. The real list then pays through the engine, and asking for the same payment again is refused, first as `not yet` and then, once the chain has settled it, as `already sent` |
 | 13 | Held, released, cancelled | A scoped `item_over` rule holds two payments; one is released, one cancelled, the rule is disabled |
 | 10 | Solana expiry and resend | The proxy answers the engine's next `getLatestBlockhash` with one captured at the start of the run, by then expired, so the engine must resubmit |
 
@@ -84,6 +88,7 @@ To run against another engine, skip `local-engine.ts` and set `FLOWS_ENGINE_URL`
 
 - `config.ts` holds the paths, keys and RPC URLs.
 - `prepare.ts` and `contracts.ts` create the test assets.
+- `signed-payments.ts` signs payment lists as the company would, and plays the attacker for row 18.
 - `multisig.ts` creates the Squads multisig and the Safe with their allowances, and confirms Safe transactions as an owner.
 - `safe-service.ts` stands in for Safe's hosted service on a local fork.
 - `rpc-proxy.ts` passes JSON-RPC through and rewrites the two answers rows 9 and 10 need.

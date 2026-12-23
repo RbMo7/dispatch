@@ -152,6 +152,15 @@ describe('the error catalogue', () => {
     );
   });
 
+  it('names the transaction that already paid an item, and says to look it up first', () => {
+    const explained = explainError(
+      { code: 'ALREADY_SENT', message: 'signer: it was already sent as 0xabc123' },
+      { chain: 'base' },
+    );
+    expect(explained.text).toContain('already has a transaction for this payment, 0xabc123.');
+    expect(explained.next).toContain('Look the transaction up before sending it again');
+  });
+
   it('explains a plain error by its message, and a code it does not know by its own words', () => {
     expect(
       explainError({ code: null, message: 'items must be a non-empty array' }, { chain: 'base' }),

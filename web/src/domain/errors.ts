@@ -212,6 +212,26 @@ export const CATALOGUE = {
     next: 'Name the Sender with `sender`.',
     fix: () => SENDERS,
   },
+  SIGNED_PAYMENTS_REQUIRED: {
+    title: 'Not a signed payment list',
+    text: (_, ctx) =>
+      `${ctx.sender?.name ?? 'This Sender'} pays only from a list your own system signed, and the request had none.`,
+    next: 'Sign the payments and send them as `signedPayments`.',
+    fix: () => docs('Sign your payments', 'guides/signed-payments'),
+  },
+  INVALID_SIGNED_PAYMENTS: {
+    title: 'Signed list not usable',
+    next: 'Fix the list, sign it again and send it.',
+    fix: () => docs('Sign your payments', 'guides/signed-payments'),
+  },
+  ALREADY_SENT: {
+    title: 'Already sent',
+    text: ({ message }) => {
+      const hash = /already sent as (\S+)/.exec(message)?.[1];
+      return `The chain already has a transaction for this payment${hash ? `, ${hash}` : ''}. The engine had lost track of it, so the Signer did not sign another.`;
+    },
+    next: 'Look the transaction up before sending it again: if it paid, there is nothing to do.',
+  },
   NONCE_ALREADY_USED: {
     title: 'Nonce already used',
     text: "Another sender keeps using this Sender's wallet. Each time the engine sent the payment, its nonce had already been used, so the engine sent it again with a fresh nonce, 3 times, and then stopped. Nothing was paid.",

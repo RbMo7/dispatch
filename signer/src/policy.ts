@@ -1,3 +1,5 @@
+import type { KeyObject } from 'node:crypto';
+
 import bs58 from 'bs58';
 import { isAddress, parseTransaction, toHex, type Hex } from 'viem';
 
@@ -8,6 +10,8 @@ import {
 } from './allowance.js';
 import type { Curve } from './backends/key-backend.js';
 import { decodeTransaction, type TransactionEffects } from './effects.js';
+import { maxNetworkFee } from './fee.js';
+import { parseListKey } from './payment-list.js';
 import {
   decodeExecTransaction,
   EXEC_TRANSACTION_SELECTOR,
@@ -40,6 +44,14 @@ export type Policy = {
   allowSpendingLimit?: true;
   /** With `allowSpendingLimit`: the only recipients such a payment may name. The amount rules count these payments too. */
   allowedRecipients?: ReadonlySet<string>;
+  /** The most one transaction may cost this key in network fees, in wei or lamports. */
+  maxFeePerTransaction?: bigint;
+  /**
+   * ADR-0070: this key pays only what is on a payment list signed by one of
+   * these keys, by the text the config names each with. A key pinned to a
+   * multisig still proposes without one: its Approvers decide on those.
+   */
+  requireSignedPayments?: ReadonlyMap<string, KeyObject>;
 };
 
 /** MultiSendCallOnly per Safe version (spike #79): 1.4.1, then 1.3.0 eip155 and canonical. */
@@ -63,6 +75,8 @@ const POLICY_KEYS = [
   'allowedMultisig',
   'allowSpendingLimit',
   'allowedRecipients',
+  'maxFeePerTransaction',
+  'requireSignedPayments',
 ];
 
 /** EVM addresses lowercase, as the decoder reports them; a Solana address must be 32 bytes of base58. */
@@ -112,6 +126,8 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     allowedMultisig,
     allowSpendingLimit,
     allowedRecipients,
+    maxFeePerTransaction,
+    requireSignedPayments,
   } = raw;
 
   if (chainIds !== undefined) {
@@ -253,6 +269,39 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     }
   }
 
+  if (maxFeePerTransaction !== undefined) {
+    const fee = parseAmount(maxFeePerTransaction);
+    if (fee === undefined) {
+      problems.push(
+        `policy.maxFeePerTransaction must be a decimal string of base units, got ${JSON.stringify(maxFeePerTransaction)}`,
+      );
+    } else {
+      policy.maxFeePerTransaction = fee;
+    }
+  }
+
+  if (requireSignedPayments !== undefined) {
+    if (!Array.isArray(requireSignedPayments) || requireSignedPayments.length === 0) {
+      problems.push('policy.requireSignedPayments must be a non-empty array of public keys');
+    } else {
+      const keys = new Map<string, KeyObject>();
+      for (const value of requireSignedPayments as unknown[]) {
+        const key = parseListKey(value);
+        if (key) keys.set(value as string, key);
+        else {
+          problems.push(
+            `policy.requireSignedPayments has a bad key ${JSON.stringify(value)}: it must be the base64 of an Ed25519 public key, as openssl prints it between the BEGIN and END lines`,
+          );
+        }
+      }
+      policy.requireSignedPayments = keys;
+      // Without a cap, an engine that can pay no stranger could still burn the balance on fees.
+      if (maxFeePerTransaction === undefined) {
+        problems.push('policy.requireSignedPayments requires policy.maxFeePerTransaction');
+      }
+    }
+  }
+
   return problems.length > 0 ? problems : policy;
 }
 
@@ -329,6 +378,16 @@ export function evaluatePolicy(
   const effects = decodeTransaction(curve, unsigned);
   if ('undecodable' in effects) {
     return { ok: false, reason: `undecodable transaction: ${effects.undecodable}` };
+  }
+  if (policy.maxFeePerTransaction !== undefined) {
+    const fee = maxNetworkFee(curve, unsigned);
+    if (fee === undefined) return { ok: false, reason: 'the transaction does not say its fee' };
+    if (fee > policy.maxFeePerTransaction) {
+      return {
+        ok: false,
+        reason: `a network fee of up to ${fee} exceeds maxFeePerTransaction ${policy.maxFeePerTransaction}`,
+      };
+    }
   }
   return checkPolicy(policy, effects);
 }

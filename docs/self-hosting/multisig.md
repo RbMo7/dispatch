@@ -445,13 +445,15 @@ In a senders file, set `"allowance": true` on the Sender instead, with `"spendin
 
 Restart both. The worker refuses to start, with `[signer allows the allowance]`, when the engine's setting is on and the Signer's is not. `pnpm dispatch doctor` warns when the key has no limit or the limits cannot be read. The console's Senders & Keys page and [List Senders](../openapi.yaml#list-senders) show each limit, what is left and when it refills.
 
+To narrow it further, add [`requireSignedPayments`](./signer.md#pay-only-from-signed-lists) to the same policy. The engine's key then pays from the allowance only what your own system signed, and a Dispatch without a signed list waits for votes. A stolen Signer token or a hacked engine can no longer spend the allowance on a stranger. A stolen key still can, because the thief does not ask the Signer.
+
 ### Stop it
 
 To stop the payments, the Approvers remove the limit in the Squads or Safe app. That holds even against a stolen key. Setting the engine's variable back to `false`, or removing `allowSpendingLimit` from the Signer's policy, stops this engine and this Signer only.
 
 ### What has been tested
 
-The whole path (the API, the worker, a separate Signer and the chain) ran on Solana devnet, and on a local copy of Base Sepolia with its real Safe and allowance module contracts and a stand-in for Safe's hosted service. On each, a Dispatch inside the limit landed with no vote, and one with a payment over it waited as a whole and was paid after two votes. The chain refused an overspend on both, and on Squads a recipient that was not listed. Not tested: Safe's older allowance module (0.1.0), which some Safes on Base mainnet have, the two apps' own screens, and mainnet.
+The whole path (the API, the worker, a separate Signer and the chain) ran on Solana devnet, and on a local copy of Base Sepolia with its real Safe and allowance module contracts and a stand-in for Safe's hosted service. On each, a Dispatch inside the limit landed with no vote, and one with a payment over it waited as a whole and was paid after two votes. The chain refused an overspend on both, and on Squads a recipient that was not listed. Both chains then ran it again with `requireSignedPayments` on the key and signed lists. Not tested: Safe's older allowance module (0.1.0), which some Safes on Base mainnet have, the two apps' own screens, and mainnet.
 
 ## For Approvers
 

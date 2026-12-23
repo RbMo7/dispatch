@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { Connection } from '@solana/web3.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import formats from 'ajv-formats';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 
 import { buildApp } from '../app.js';
@@ -56,6 +56,11 @@ const SPEC = parse(
 ) as Json;
 const TOKEN = 'contract-test-token';
 const OPERATOR_TOKEN = 'contract-test-operator-token';
+/** The `signed` Sender of the examples, and the key its signed lists are checked with. */
+const SIGNED_SENDER = '0xaB18956b2fbB62e952021B700A28666127439366';
+const LIST_KEY = 'MCowBQYDK2VwAyEAo2UsWsgce7ZbiN158+/rhVh7fLsgUmd4SfN/WfYMpAw=';
+/** While the example list is valid: a signed list lasts 30 days at most. */
+const NOW = new Date('2026-12-23T14:30:00.000Z');
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
 
@@ -253,6 +258,8 @@ const senderReads: SenderReads = {
                     ? {
                         allowSpendingLimit: true,
                         allowedRecipients: ['0x000000000000000000000000000000000000dead'],
+                        maxFeePerTransaction: '1000000000000000',
+                        requireSignedPayments: [LIST_KEY],
                       }
                     : {}),
                 },
@@ -409,7 +416,15 @@ async function buildContractApp() {
     address: address as SenderAddress,
     isDefault,
   });
-  // Two named Senders on Base, `payouts` the default, and one on Solana.
+  await store.recordSignerKey({
+    chain: 'base',
+    address: SIGNED_SENDER,
+    read: {
+      pins: { address: SIGNED_SENDER, curve: 'secp256k1', requireSignedPayments: [LIST_KEY] },
+    },
+    readAt: NOW,
+  });
+  // Three named Senders on Base, `payouts` the default, and one on Solana.
   const chainRegistry = ChainRegistry.fromSenders([
     {
       ...sender('base', 'payouts', '0x7499BC37AcA4f0F4a7A982Afdfea340AfDd74e6A', true),
@@ -419,6 +434,10 @@ async function buildContractApp() {
       ...sender('base', 'treasury', SAFE_SENDER, false),
       handler: await baseHandler(SAFE_SENDER),
       approverLabels: { [OWNER_A.toLowerCase()]: 'Priya, finance' },
+    },
+    {
+      ...sender('base', 'signed', SIGNED_SENDER, false),
+      handler: await baseHandler(SIGNED_SENDER),
     },
     {
       ...sender('solana', 'payouts', '33zPSL7vhxoi6TU8DAeTJCrmcmEU7zsmhZGh7BrDjCXf', true),
@@ -511,7 +530,12 @@ describe('docs/openapi.yaml against the real routes', () => {
     return { chain: 'base', items: Array.from({ length: 12_000 }, () => item) };
   }
 
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
   beforeAll(async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: NOW });
     ({ app, store, routes: servedV1Routes } = await buildContractApp());
     expect(servedV1Routes).not.toHaveLength(0);
   });

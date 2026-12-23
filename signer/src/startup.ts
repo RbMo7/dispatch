@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs';
 
 import { createBackends } from './backends/index.js';
+import { createEvmReader, createSolanaReader } from './chain-reader.js';
 import { lookupKey, parseSignerConfig, type SignerConfig } from './config.js';
+import { PaymentRecord } from './payment-record.js';
 import { createSignerServer, type Keyring, type KeyringEntry } from './server.js';
+import { SignedPayments } from './signed-payments.js';
 
 type Env = Record<string, string | undefined>;
 
@@ -53,6 +56,38 @@ async function verifiedKeyring(config: SignerConfig, env: Env): Promise<Keyring>
 }
 
 /**
+ * ADR-0070: what a key with `requireSignedPayments` needs besides its policy:
+ * a file to remember what it signed, and its own view of its chain.
+ */
+function signedPaymentsFor(config: SignerConfig, env: Env): SignedPayments | undefined {
+  const curves = new Set(
+    [...config.values()].filter((e) => e.policy?.requireSignedPayments).map((e) => e.curve),
+  );
+  if (curves.size === 0) return undefined;
+  const need = (name: string, what: string): string => {
+    const value = env[name];
+    if (value === undefined || value === '') {
+      throw new Error(`${name} is required by policy.requireSignedPayments: ${what}`);
+    }
+    return value;
+  };
+  const evmUrl = curves.has('secp256k1')
+    ? need('SIGNER_BASE_RPC_URL', "a Base RPC URL, from another provider than the engine's")
+    : undefined;
+  const solanaUrl = curves.has('ed25519')
+    ? need('SIGNER_SOLANA_RPC_URL', "a Solana RPC URL, from another provider than the engine's")
+    : undefined;
+  return new SignedPayments({
+    record: new PaymentRecord(
+      need('SIGNER_RECORD', 'the file where the Signer records every payment it signed for'),
+    ),
+    evm: evmUrl === undefined ? undefined : createEvmReader(evmUrl),
+    solana: solanaUrl === undefined ? undefined : createSolanaReader(solanaUrl),
+    onError: (message) => console.error(message),
+  });
+}
+
+/**
  * Everything the Signer does before it may listen: read and validate
  * SIGNER_CONFIG, build its backends, and prove every address. Throws,
  * naming what is wrong, instead of returning a server that could sign
@@ -65,10 +100,12 @@ export async function buildSigner(env: Env, audit?: (line: string) => void) {
       'SIGNER_CONFIG is required: the path to the JSON file mapping addresses to keys',
     );
   }
-  const keyring = await verifiedKeyring(readConfig(configPath), env);
+  const config = readConfig(configPath);
+  const keyring = await verifiedKeyring(config, env);
   return createSignerServer({
     keyring,
     authToken: env.SIGNER_AUTH_TOKEN ?? '',
+    signedPayments: signedPaymentsFor(config, env),
     ...(audit ? { audit } : {}),
   });
 }

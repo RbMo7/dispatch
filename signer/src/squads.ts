@@ -31,7 +31,7 @@ const REFUSED_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** ComputeBudget instructions that ride along: requestHeapFrame, setComputeUnitLimit, setComputeUnitPrice. */
-const COMPUTE_BUDGET_INSTRUCTIONS: ReadonlySet<number> = new Set([1, 2, 3]);
+export const COMPUTE_BUDGET_INSTRUCTIONS: ReadonlySet<number> = new Set([1, 2, 3]);
 
 /** The Associated Token program's CreateIdempotent. */
 const CREATE_IDEMPOTENT = 1;

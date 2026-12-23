@@ -9,6 +9,7 @@ import { InMemoryDispatchStore } from './in-memory-dispatch-store.js';
 import { runProposalStoreConformanceSuite } from './proposal-store-conformance.js';
 import { runListConformanceSuite } from './list-conformance.js';
 import { runSetupCheckConformanceSuite } from './setup-check-conformance.js';
+import { runSignedPaymentsConformanceSuite } from './signed-payments-conformance.js';
 import { runSignerKeyConformanceSuite } from './signer-key-conformance.js';
 import { runEffectsConformanceSuite } from './effects-conformance.js';
 import { runTimelineConformanceSuite } from './timeline-conformance.js';
@@ -41,6 +42,7 @@ describe('InMemoryDispatchStore', () => {
   runRejectedRequestConformanceSuite(() => new InMemoryDispatchStore());
   runForeignNonceConformanceSuite(() => new InMemoryDispatchStore());
   runSignerKeyConformanceSuite(() => new InMemoryDispatchStore());
+  runSignedPaymentsConformanceSuite(() => new InMemoryDispatchStore());
   runSetupCheckConformanceSuite(() => new InMemoryDispatchStore());
 
   describe('createDispatch', () => {

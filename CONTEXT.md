@@ -66,6 +66,10 @@ _Avoid_: Approval Sender, Multisig Wallet (ambiguous with a Treasury)
 What a Multisig Sender's Approvers let the engine's own key pay without a vote: one or more limits, each an amount of one asset per period, created in the multisig and enforced by the chain. The engine reads it and never sets it. A Dispatch is paid from the Allowance whole, or becomes Proposals whole. Off unless turned on in the engine's settings and in the Signer's policy (ADR-0069).
 _Avoid_: Spending Limit (one limit on the chain, of which an Allowance may have several), Budget, Quota
 
+**Signed Payment List**:
+The Payments a caller's own system asked for, signed with a key neither the engine nor the Signer holds. One list becomes one Managed Dispatch, and its id is the Idempotency Key. A Signer key whose policy requires one pays only what a list says, once per id, so a compromised engine cannot pay anyone else (ADR-0070).
+_Avoid_: Voucher, Intent, Payment File, Authorization
+
 **Transaction**:
 One broadcastable, chain-native unit with its own hash/signature. Always written down, hash included, *before* it is sent (ADR-0041), so a crash or an ambiguous send can never lose track of one that may land. Its status is `PENDING`, `CONFIRMED`, `FAILED` or `ABANDONED`, or, for a Multisig Sender's Call, `UNPROPOSED` (claimed, in no Proposal yet) or `AWAITING_APPROVAL` (inside a Proposal), which hold no hash until the Proposal is executed (ADR-0054). A fee-bumped Call also has `REPLACED` versions (superseded, still watched) and `DROPPED` ones (another version settled the Call, or the version provably can never land: a Solana Call resubmitted after its blockhash expired, ADR-0042, or a Base Call sent again after another sender took its nonce, ADR-0064). Those two are never a Call's reported status.
 

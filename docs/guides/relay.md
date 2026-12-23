@@ -67,7 +67,7 @@ A Solana transaction is valid only until its blockhash expires, about a minute a
 
 ## 2. Send it
 
-Put the bytes in `signedTransaction` and set `"mode": "relay"`. The body takes nothing else: no `items`, no `retryPolicy`, no `bulkCall`. Sending any of them is a `400`.
+Put the bytes in `signedTransaction` and set `"mode": "relay"`. The body takes nothing else: no `items`, no `retryPolicy`, no `bulkCall`, no `signedPayments`. Sending any of them is a `400`.
 
 ```sh title="Base"
 curl -s -X POST "$DISPATCH_URL/v1/dispatch" \

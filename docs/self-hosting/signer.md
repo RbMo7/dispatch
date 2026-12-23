@@ -180,6 +180,8 @@ A policy is optional, but an address without one is signed for unconditionally, 
 - `allowedMultisig` (Solana only). Pins the key to one Squads multisig: it signs only that multisig's `vaultTransactionCreate`, `proposalCreate`, `vaultTransactionExecute` and `vaultTransactionAccountsClose`, plus the ComputeBudget instructions that accompany them, with itself as fee payer. It refuses votes (approve, reject, cancel), config transactions and every other program. The nested payments are not decoded; the Approvers' vote is the control. If you also set `allowedDestinations`, list the Squads program in it.
 - `allowSpendingLimit` (only with `allowedSafe` or `allowedMultisig`). `true` lets the key also pay from the spending limit its multisig gave it, with no vote: `executeAllowanceTransfer` on Safe's allowance module, or Squads' `spendingLimitUse`, for the pinned account and this key only. Nobody votes on these payments, so the Signer does decode them, and the amount caps count them. Leave it out unless you use an [allowance](./multisig.md#pay-within-an-allowance).
 - `allowedRecipients` (only with `allowSpendingLimit`). The only addresses such a payment may go to. On Solana these are wallets, not token accounts. It does not restrict proposals, which the Approvers check.
+- `maxFeePerTransaction`. The most one transaction may cost the key in network fees, in wei or lamports. A transaction that could cost more is refused.
+- `requireSignedPayments` (needs `maxFeePerTransaction`). Pays only from a list of payments your own system signed, once each. It holds the public keys whose signatures count. [Pay only from signed lists](#pay-only-from-signed-lists) sets it up.
 
 A misspelled rule, a bad address, or a bad amount stops the Signer at startup. Before you write a policy, know where it can surprise you:
 
@@ -188,13 +190,56 @@ A misspelled rule, a bad address, or a bad amount stops the Signer at startup. B
 - **Bulk Call ERC-20 items count against the Sender's token cap.** They spend the aggregator's balance, not the Sender's, but the Signer sums every ERC-20 `transfer` in the transaction.
 - **Caps apply per transaction, so they cap a whole bundle.** The engine bundles several Payments into one transaction (one Bulk Call chunk on Base, up to a full message on Solana). A bundle whose total is over the cap is refused, even when each Payment is under it.
 - **Nothing in the Signer limits totals across transactions.** It has no daily cap. A compromised engine can still send many transactions that are each within the policy. Keep only what you need in each Sender. For a cap per day that the chain enforces, use a Multisig Sender with an [allowance](./multisig.md#pay-within-an-allowance).
-- **On Solana, `allowedDestinations` doesn't restrict recipients.** It lists programs. Cap the amounts to limit how much leaves.
+- **On Solana, `allowedDestinations` doesn't restrict recipients.** It lists programs. Cap the amounts to limit how much leaves, or pay only from signed lists.
 - **What the Signer can't read, it refuses.** With a policy set, it refuses bytes it can't decode, such as an unknown transaction type or malformed calldata. It also refuses any call to a capped token that it can't count, such as `approve`. The refusal names what it couldn't read.
 - **An allowed contract is trusted with whatever it does next.** The Signer reads the transaction's own call and every call inside `aggregate3Value`. Whatever a listed contract does after that, the policy never sees. List only contracts you trust that far.
 
 ### Keys for a Multisig Sender
 
 A Multisig Sender (Squads on Solana, Safe on Base) needs one more key behind the Signer: the engine's own, which proposes and executes but can never approve. It is an ordinary key on any backend, with a policy that pins it to one multisig with `allowedMultisig` or one Safe with `allowedSafe`, as above. With `allowSpendingLimit` it can also pay within a limit the Approvers gave it. Setting up the multisig, the key's permissions and the delegate registration is in [Set up a multisig Sender](./multisig.md). The Signer's own startup does not check that the multisig's members or the Safe's owners exclude the key. The engine checks that when it starts.
+
+### Pay only from signed lists
+
+A policy limits what a hacked engine can take, but within those limits the Signer cannot tell a real payment from a fake one. With `requireSignedPayments` it can. Your payroll or order system signs each list of payments with a key that never touches Dispatch, and the Signer refuses any payment that is not on a list. [Sign your payments](../guides/signed-payments.md) is the developer's side, with a table of what this stops and what it does not.
+
+1. Get the public key from whoever runs that system. It is one line that starts with `MCowBQYDK2VwAyEA`.
+2. Add both rules to the policy of the key that pays:
+
+   ```json
+   {
+     "0x1Dd9661FAb2d82731E033c21C46BA009633bf558": {
+       "curve": "secp256k1",
+       "backend": "privy",
+       "keyRef": "<privy-wallet-id>",
+       "policy": {
+         "chainIds": [8453],
+         "requireSignedPayments": ["MCowBQYDK2VwAyEA…"],
+         "maxFeePerTransaction": "1000000000000000"
+       }
+     }
+   }
+   ```
+
+   The cap here is 0.001 ETH. For a Solana key, `"1000000"` is 0.001 SOL. A payment that needs a higher fee is refused, so leave room for a busy network. On Base the small fee for posting data to Ethereum comes on top of the cap.
+3. Give the Signer what it needs to pay each payment once:
+
+   | Variable | What it holds |
+   | --- | --- |
+   | `SIGNER_RECORD` | The path of a file, on a disk that survives a restart, where the Signer writes down every payment it signs. Compose sets it already. |
+   | `SIGNER_BASE_RPC_URL` | A Base RPC URL. Needed when a Base key has the rule. |
+   | `SIGNER_SOLANA_RPC_URL` | A Solana RPC URL. Needed when a Solana key has the rule. |
+
+   Use another RPC provider than the engine's. The Signer asks it whether an earlier transaction can still land before it signs the same payment again. If one attacker controlled both the engine and that answer, a listed payment could be made twice.
+4. Let the Sender's queue empty, then restart the Signer. A Dispatch that was accepted without a list fails with `SIGNER_REFUSED` once the rule is on.
+
+Every other rule in the policy still applies. A key with this rule signs plain payments of coins and tokens. It signs no contract calls and no Bulk Calls. A Multisig Sender's key needs a list only for payments from its [allowance](./multisig.md#pay-within-an-allowance), since people approve everything else.
+
+Look after these:
+
+- **The record.** Run one Signer per key. Two Signers with a record each could both sign the same payment. If the file is lost, the Signer starts a new one and refuses every list signed before it, because it can no longer tell what was paid. Check the chain, then have the payments signed again under new ids. `docker compose down -v` deletes Compose's copy.
+- **The clock.** The Signer decides whether a list has expired by its own clock. Keep the host's time synchronized.
+- **A restored database.** After you restore the engine's database from a backup, it may not know about payments it already sent. The Signer still does, and does not sign them again. Such an item ends `abandoned` with `ALREADY_SENT`, or `failed` if the Sender no longer covers it. Check the chain or the Signer's audit log before anyone signs those payments under a new id.
+- **Replacing the public key.** List the old and the new key together, move the other system to the new one, then remove the old one. Restart the Signer after each change. The API learns of it within five minutes.
 
 ## 5. Create the bearer token
 
@@ -242,6 +287,8 @@ PRIVY_AUTHORIZATION_KEY=<privy-authorization-private-key>
 AWS_REGION=<region>
 ```
 
+If a policy has `requireSignedPayments`, add `SIGNER_RECORD=/record/payments.sqlite` and the RPC URLs it needs to this file, and `-v dispatch-signer-record:/record` to the command below.
+
 Run it on the private network the worker uses, with the config mounted read-only and no published port:
 
 ```sh
@@ -270,6 +317,7 @@ Before it listens, the Signer reads the config, builds each backend it names, an
 | `the key file did not decrypt: the passphrase is wrong, or the file was altered` | A `local` key. Check the passphrase first, then whether the file changed. |
 | `these addresses don't match their keys:` and `expected …, derived …` | The key behind a `keyRef` has a different address. Fix the address or the `keyRef`. |
 | `these addresses don't match their keys:` and a backend error | The backend could not produce the key's address. Examples are missing AWS credentials or region, a KMS key with the wrong key spec or usage, and a wrong Privy wallet ID. |
+| `SIGNER_RECORD is required by policy.requireSignedPayments`, and the like for an RPC URL | A key pays only from signed lists, and the Signer lacks something [that rule needs](#pay-only-from-signed-lists). |
 | `SIGNER_AUTH_TOKEN is required` | The token is unset. The Signer checks it after the keys, so this can appear after every key is proven. |
 
 On success it prints `signer listening on :8421` on stderr.
@@ -306,7 +354,7 @@ curl -s "http://dispatch-signer:8421/keys/0x1Dd9661FAb2d82731E033c21C46BA009633b
 {"address":"0x1Dd9661FAb2d82731E033c21C46BA009633bf558","curve":"secp256k1"}
 ```
 
-The answer carries only `address`, `curve`, `chainIds`, `allowedSafe`, `allowedMultisig`, `allowSpendingLimit` and `allowedRecipients`, each present only when the policy sets it. Never a key, a key reference, or any other part of the policy (destinations, amount caps, MultiSend lists). EVM addresses come back lowercase, as the policy stores them. A wrong token is `401`. An address the config doesn't hold is `404 no key for address …`. A Signer too old to have this route answers `404 not found` for it, and the engine refuses to start against it: upgrade the Signer. This check guards against a misconfigured policy. It does not defend against a compromised Signer, which could report anything. The real control is the Signer refusing at `/sign`.
+The answer carries only `address`, `curve`, `chainIds`, `allowedSafe`, `allowedMultisig`, `allowSpendingLimit`, `allowedRecipients`, `maxFeePerTransaction` and `requireSignedPayments`, each present only when the policy sets it. Never a key, a key reference, or any other part of the policy (destinations, amount caps, MultiSend lists). EVM addresses come back lowercase, as the policy stores them. A wrong token is `401`. An address the config doesn't hold is `404 no key for address …`. A Signer too old to have this route answers `404 not found` for it, and the engine refuses to start against it: upgrade the Signer. This check guards against a misconfigured policy. It does not defend against a compromised Signer, which could report anything. The real control is the Signer refusing at `/sign`.
 
 ## 9. Read the audit log
 
@@ -323,7 +371,8 @@ Each line has these fields. A field the request didn't carry is left out.
 - `address` and `chain`. The Sender and chain the request named.
 - `transactionId`. Present only when `decision` is `signed`. On Base, the hash of the signed transaction. On Solana, the transaction's signature in base58.
 - `kind`, `safe` and `safeNonce`. Only on a request to sign a Safe transaction: `"safeTransaction"`, the Safe's address, and the transaction's nonce. On a `signed` line, `transactionId` is then the Safe transaction hash. A pin read has `kind: "policy-read"` and the address.
-- `decision`. One of the five below.
+- `paymentLists`. On a payment from signed lists: each list's `id`, and which of its `items` the transaction pays, counted from 0.
+- `decision`. One of the seven below.
 - `status`. The HTTP status the Signer answered with.
 - `reason`. Why it didn't sign: the policy's reason for `refused`, or the error otherwise.
 
@@ -332,6 +381,8 @@ Each line has these fields. A field the request didn't carry is left out.
 | `signed` | 200 | The Signer signed. |
 | `read` | 200 | A policy read was answered. Nothing was signed. |
 | `refused` | 403 | The policy refused the transaction. The engine reports `SIGNER_REFUSED`. |
+| `not-yet` | 409 | Signed lists only. Nothing was signed, because an earlier transaction for the same payment can still land, or the Signer could not read the chain. The engine asks again later. |
+| `already-sent` | 409 | Signed lists only. Nothing was signed, because the chain already has a transaction for this payment. The engine reports `ALREADY_SENT`. |
 | `rejected` | 400, 401, 404 | The Signer would never sign this request. 400 is a malformed request, 401 a missing or wrong token, 404 an address the config doesn't hold (also a policy read for one). |
 | `failed` | 500 | The backend failed to sign, for example Privy or KMS was unreachable or refused the credentials. |
 
@@ -340,6 +391,7 @@ To match a signature with the engine's records, look up `transactionId`. The eng
 Alert on these:
 
 - Any `refused`. Either the policy is wrong for real traffic, or something asked for a transaction you did not allow.
+- Any `already-sent`. The engine asked for a payment it had already made. Its database was restored from a backup, or someone else is asking.
 - Any `failed`. The backend can't sign, so Calls are failing.
 - Any `rejected` with status 401. Either the tokens disagree, or something other than your worker can reach the Signer.
 - Any `rejected` with status 404. The engine's Sender address and the Signer's config disagree.
@@ -349,6 +401,8 @@ Alert on these:
 When a Call's first signing fails, the Call is `FAILED` with a structured error in its item's `error` field, and the worker logs `call(s) failed`. Nothing was sent, so after you fix the cause, submit the payment again with a new `Idempotency-Key`.
 
 `SIGNER_REFUSED` means the policy refused the transaction. The message is `signer refused: <reason>`, with the same reason as the audit line. It is definite. The Call is `FAILED` and never retried. A refused Base fee-bump stops bumping, and the original transaction is still tracked. A refused Solana resubmission fails the Call.
+
+For a payment from a signed list, `not signed yet; asked for again later` in the worker's log means the Signer is waiting for an earlier transaction to become impossible, or cannot reach its own RPC. The item stays `broadcasting`, and the engine asks again every few minutes. If it lasts longer than half an hour, check `SIGNER_BASE_RPC_URL` or `SIGNER_SOLANA_RPC_URL`: the Signer's stderr has the RPC's error.
 
 `SIGNER_UNREACHABLE` covers every other Signer failure. Its message names the cause:
 

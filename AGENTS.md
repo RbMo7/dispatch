@@ -73,7 +73,13 @@ The chain engine, through PR #108:
 
 `.scratch/spending-allowance/spec.md`; ADR-0069. A Multisig Sender can pay a Dispatch without a vote when all of it fits a spending limit its Approvers gave the engine's key, in Squads or in Safe's allowance module. Off by default, and turned on in two places: the engine's setting and `allowSpendingLimit` in the Signer's policy. Rows 15 and 16 of `scripts/flows/` ran it through the API, the worker and a separate Signer.
 
+### Signed payments
+
+`.scratch/signed-payments/spec.md`; ADR-0070. A key with `requireSignedPayments` in its Signer policy pays only from a list of payments the caller's own system signed, once each, so a compromised engine cannot pay a stranger. The Signer keeps a record (`SIGNER_RECORD`, `node:sqlite`) and reads each chain through its own RPC. `POST /v1/dispatch` takes the list as `signedPayments` in place of `items`. Off by default. Rows 17 and 18 of `scripts/flows/` ran it live, the second as an attacker with the Signer's token, and rows 15 and 16 ran again with the rule on the allowance keys (`FLOWS_SIGNED_ALLOWANCE=1`).
+
 ### Unproven
+
+- Signed payments on Base Sepolia itself: rows 16 to 18 ran on a local fork for Base.
 
 - The Safe allowance on Base Sepolia itself and with Safe's hosted service: row 16 ran on a local fork, with `scripts/flows/safe-service.ts` in the service's place, because the shared Base key has no test ETH. Safe's allowance module 0.1.0, which exists on Base mainnet only, has not run at all.
 - The opt-in multisig e2e tests (`RUN_SQUADS=1`, `RUN_SAFE=1`) themselves, against a Multisig Sender in a senders file. The same paths, and the Signer pin check against a live Signer, ran in `scripts/flows/` rows 11 and 12.
@@ -85,6 +91,6 @@ The chain engine, through PR #108:
 
 Every open issue carries one status label (see above).
 
-- `in-review`: #188 to #191 (four small console fixes, PRs #192 to #195). #196 (the spending allowance).
+- `in-review`: #188 to #191 (four small console fixes, PRs #192 to #195). #198 (signed payments).
 - `blocked`: #175 (the Safe executor key, the foreign-nonce record write, duplicate warnings).
 - `waiting`: #61 (needs operator AWS keys), #91 (a human checks that the Squads app shows a batch's contents), #96 (human checks before mainnet: Squads app labels and rent collector, Safe plan quotas, delegate removal, self-hosting).

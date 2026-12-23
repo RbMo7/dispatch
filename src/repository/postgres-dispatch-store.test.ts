@@ -29,6 +29,7 @@ import { runProposalStoreConformanceSuite } from './proposal-store-conformance.j
 import { runListConformanceSuite } from './list-conformance.js';
 import { runSetupCheckConformanceSuite } from './setup-check-conformance.js';
 import { runSenderScopeConformanceSuite } from './sender-scope-conformance.js';
+import { runSignedPaymentsConformanceSuite } from './signed-payments-conformance.js';
 import { runSignerKeyConformanceSuite } from './signer-key-conformance.js';
 import { runEffectsConformanceSuite } from './effects-conformance.js';
 import { runTimelineConformanceSuite } from './timeline-conformance.js';
@@ -74,6 +75,7 @@ describe('PostgresDispatchStore (real Postgres)', () => {
   runEffectsConformanceSuite(() => new PostgresDispatchStore(db));
   runFlagRuleConformanceSuite(() => new PostgresDispatchStore(db));
   runSignerKeyConformanceSuite(() => new PostgresDispatchStore(db));
+  runSignedPaymentsConformanceSuite(() => new PostgresDispatchStore(db));
   runSetupCheckConformanceSuite(() => new PostgresDispatchStore(db));
   runKnownAssetConformanceSuite(() => new PostgresDispatchStore(db));
   runKnownContractConformanceSuite(() => new PostgresDispatchStore(db));

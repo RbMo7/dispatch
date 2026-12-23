@@ -12,6 +12,7 @@ import type { TransactionEffects } from '../domain/effects.js';
 import { decodeCall, decodeEffects } from '../effects/decode.js';
 import { labelOf, type EffectsView, type Known } from '../effects/view.js';
 import { toWireDefinition } from './flag-rule-wire.js';
+import { readSignedPayments } from './signed-payments.js';
 import { relaySignedView } from './signed-view.js';
 import { buildTimeline } from './timeline.js';
 
@@ -36,6 +37,16 @@ function senderView(dispatch: Dispatch, nameOf: SenderNameOf | undefined) {
       name: nameOf?.(dispatch.chain, dispatch.senderAddress) ?? null,
       address: dispatch.senderAddress,
     },
+  };
+}
+
+/** ADR-0070: when the signed payment list it was submitted with was issued and expires. Its payments are the items. */
+function signedPaymentsView(jws: string | null) {
+  const list = jws === null ? undefined : readSignedPayments(jws);
+  if (!list?.ok) return {};
+  const { issuedAt, expiresAt } = list.value;
+  return {
+    signedPayments: { issuedAt: issuedAt.toISOString(), expiresAt: expiresAt.toISOString() },
   };
 }
 
@@ -273,6 +284,7 @@ export async function readDispatchView(
             },
           }
         : {}),
+      ...signedPaymentsView(dispatch.signedPayments),
       items,
       ...(hold ? { hold: toWireHold(hold) } : {}),
       ...(await cancellationView(store, dispatch.id, dispatch.status)),

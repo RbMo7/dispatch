@@ -4,6 +4,10 @@ export type DispatchErrorCode =
   | 'SIGNER_UNREACHABLE'
   /** ADR-0046: the Signer answered 403 `{ error, reason }`, a deliberate policy refusal. Definite, never retried. */
   | 'SIGNER_REFUSED'
+  /** ADR-0070: the Signer answered 409 `not yet`: it signed nothing, because an earlier transaction for the same payment may still land. Never reported: the engine asks again. */
+  | 'SIGNER_NOT_YET'
+  /** ADR-0070: the Signer answered 409 `already sent`: the chain has an earlier transaction for the same payment. The Call is ABANDONED, not FAILED, so nobody takes it as unpaid. */
+  | 'ALREADY_SENT'
   | 'CHAIN_REJECTED'
   | 'RPC_UNAVAILABLE'
   | 'CHAIN_NOT_ENABLED'
@@ -20,7 +24,11 @@ export type DispatchErrorCode =
   /** ADR-0060: a Managed Dispatch names a Sender its chain does not have. */
   | 'UNKNOWN_SENDER'
   /** ADR-0060: a Managed Dispatch names no Sender, and its chain has no default. */
-  | 'SENDER_REQUIRED';
+  | 'SENDER_REQUIRED'
+  /** ADR-0070: this Sender's key pays only from a signed payment list, and the request has none. */
+  | 'SIGNED_PAYMENTS_REQUIRED'
+  /** ADR-0070: the request's signed payment list cannot be used. */
+  | 'INVALID_SIGNED_PAYMENTS';
 
 export type DispatchError = {
   code: DispatchErrorCode;
