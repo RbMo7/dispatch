@@ -335,6 +335,12 @@ export interface DispatchStore {
   createTransactions(inputs: NewTransactionInput[]): Promise<Transaction[]>;
   /** #20 review: every Transaction for `chain` that is PENDING or REPLACED — what a restarted Chain Handler must never hand a nonce out over. */
   listUnsettledTransactions(chain: Chain): Promise<Transaction[]>;
+  /**
+   * ADR-0069: a Multisig Sender's PENDING Transactions that belong to no
+   * Proposal, which are its allowance payments the chain may not have counted
+   * yet. One row per Call: a fee bump's superseded versions are not included.
+   */
+  listAllowanceInFlight(sender: SenderRef): Promise<Transaction[]>;
   /** #20 review: re-stamps these Dispatches' claims as live — a heartbeat, so a slow batch is never mistaken for a crashed one. */
   touchClaims(dispatchIds: string[]): Promise<void>;
   /** Persists a Call that failed before ever reaching a broadcast (validateCall/prepare/sign) — no hash/signedBytes exist yet, unlike createTransaction. */

@@ -33,6 +33,10 @@ export type SignerPins = {
   chainIds?: number[];
   allowedSafe?: string;
   allowedMultisig?: string;
+  /** ADR-0069: the key may pay from a spending limit its multisig gave it. */
+  allowSpendingLimit?: true;
+  /** ADR-0069: the only recipients it may pay from one; absent for any. */
+  allowedRecipients?: string[];
 };
 
 /**
@@ -226,10 +230,15 @@ function parsePins(text: string): SignerPins | undefined {
     return undefined;
   }
   if (typeof body !== 'object' || body === null) return undefined;
-  const { address, curve, chainIds, allowedSafe, allowedMultisig } = body as Record<
-    string,
-    unknown
-  >;
+  const {
+    address,
+    curve,
+    chainIds,
+    allowedSafe,
+    allowedMultisig,
+    allowSpendingLimit,
+    allowedRecipients,
+  } = body as Record<string, unknown>;
   if (typeof address !== 'string' || (curve !== 'secp256k1' && curve !== 'ed25519'))
     return undefined;
   if (
@@ -240,11 +249,19 @@ function parsePins(text: string): SignerPins | undefined {
   }
   if (allowedSafe !== undefined && typeof allowedSafe !== 'string') return undefined;
   if (allowedMultisig !== undefined && typeof allowedMultisig !== 'string') return undefined;
+  if (
+    allowedRecipients !== undefined &&
+    !(Array.isArray(allowedRecipients) && allowedRecipients.every((r) => typeof r === 'string'))
+  ) {
+    return undefined;
+  }
   return {
     address,
     curve,
     ...(chainIds !== undefined ? { chainIds: chainIds as number[] } : {}),
     ...(allowedSafe !== undefined ? { allowedSafe } : {}),
     ...(allowedMultisig !== undefined ? { allowedMultisig } : {}),
+    ...(allowSpendingLimit === true ? { allowSpendingLimit } : {}),
+    ...(allowedRecipients !== undefined ? { allowedRecipients: allowedRecipients } : {}),
   };
 }

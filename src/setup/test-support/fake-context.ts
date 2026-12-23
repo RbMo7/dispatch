@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 
 import { configFrom, type Env } from '../../config.js';
 import type { Chain } from '../../domain/chain.js';
-import { ok } from '../../domain/result.js';
+import { err, ok } from '../../domain/result.js';
 import type { CheckContext, CheckResult, ChainReads } from '../check.js';
 import { CHECKS } from '../checks.js';
 import { planChecks, runPlanned, type CheckOutcome } from '../run.js';
@@ -78,6 +78,7 @@ export function fakeContext(
       readPins: (address) => Promise.resolve({ kind: 'pins', pins: { address, curve: 'ed25519' } }),
     },
     multisigStartup: () => Promise.resolve({ failures: [], warnings: [] }),
+    allowanceLimits: () => Promise.resolve(ok([])),
     apiEnvironment: () =>
       Promise.resolve({ source: 'compose', env: { SIGNER_URL: '', SIGNER_AUTH_TOKEN: '' } }),
     consoleBuilt: () => true,
@@ -141,6 +142,14 @@ export function leakyContext(): { context: CheckContext; secrets: string[] } {
           message: `failed to reach signer at ${signerUrl}: connect ECONNREFUSED`,
         }),
     },
+    allowanceLimits: () =>
+      Promise.resolve(
+        err({
+          code: 'RPC_UNAVAILABLE',
+          message: 'could not read the limits',
+          chainDetail: `request to ${env.SOLANA_RPC_URL} failed`,
+        }),
+      ),
     multisigStartup: () =>
       Promise.resolve({
         failures: [

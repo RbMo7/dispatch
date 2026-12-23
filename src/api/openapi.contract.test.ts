@@ -205,6 +205,21 @@ const senderConfigs: SenderConfig[] = [
       rewatchWindowMs: 1_000,
     },
   },
+  {
+    chain: 'base',
+    name: 'grants',
+    isDefault: false,
+    network: 'base-sepolia',
+    address: '0x5afe000000000000000000000000000000005aff',
+    assets,
+    approval: {
+      mode: 'safe',
+      multisigAddress: '0x5afe000000000000000000000000000000005aff',
+      engineKey: '0xe0ed000000000000000000000000000000000e0e',
+      holders: { sender: 'safe', proposer: 'executor' },
+      rewatchWindowMs: 1_000,
+    },
+  },
 ];
 
 /** One Sender of each mode, with every kind of read the route can report: pins, a failed read, none yet. */
@@ -229,12 +244,52 @@ const senderReads: SenderReads = {
           : {
               chain,
               address,
-              read: { pins: { address, curve: 'secp256k1', chainIds: [84532] } },
+              read: {
+                pins: {
+                  address,
+                  curve: 'secp256k1',
+                  chainIds: [84532],
+                  ...(address.startsWith('0xe0ed')
+                    ? {
+                        allowSpendingLimit: true,
+                        allowedRecipients: ['0x000000000000000000000000000000000000dead'],
+                      }
+                    : {}),
+                },
+              },
               readAt: new Date(),
             },
     ),
   readThreshold: (chain) =>
     Promise.resolve(chain === 'solana' ? ok(2) : err({ code: 'RPC_UNAVAILABLE', message: 'down' })),
+  // One allowance that is off, one that could not be read, and one with a limit of each kind.
+  readAllowance: (chain, address) =>
+    Promise.resolve(
+      chain === 'solana'
+        ? null
+        : address.endsWith('5afe')
+          ? err({ code: 'RPC_UNAVAILABLE', message: 'down' })
+          : ok([
+              {
+                id: 'module:USDC',
+                token: '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+                asset: 'USDC',
+                amount: '5000000000',
+                remaining: '1200000000',
+                resetsAt: new Date('2026-11-02T00:00:00.000Z'),
+                recipients: null,
+              },
+              {
+                id: 'module:0xdead',
+                token: '0x000000000000000000000000000000000000dEaD',
+                asset: '0x000000000000000000000000000000000000dEaD',
+                amount: '10',
+                remaining: '10',
+                resetsAt: null,
+                recipients: null,
+              },
+            ]),
+    ),
   listCommitted: () => Promise.resolve([{ asset: 'SOL', amount: '2039280' }]),
   foreignActivity: () => Promise.resolve(null),
   now: () => new Date('2026-11-01T02:09:20.649Z'),

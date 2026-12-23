@@ -1,3 +1,4 @@
+import type { AllowanceDraw, AllowanceLimit } from '../domain/allowance.js';
 import type { CallForChain, DispatchItem, Payment } from '../domain/call.js';
 import type { Chain } from '../domain/chain.js';
 import type { BulkCall } from '../domain/dispatch.js';
@@ -149,6 +150,31 @@ export type ApprovalCost = {
   rentLocked: string;
 };
 
+/** ADR-0069: one Call to pay from an allowance, and the `AllowanceLimit.id` it was planned against. */
+export type AllowancePayment<C extends Chain = Chain> = { call: CallForChain<C>; limitId: string };
+
+/**
+ * ADR-0069, optional: paying from a Multisig Sender within a limit its
+ * Approvers set on the chain, without a Proposal. The engine's key signs
+ * (`ApprovalCapability.proposerAddress`), the multisig pays, and the chain
+ * refuses anything over the limit. It cannot set, raise or refill a limit.
+ */
+export interface AllowanceCapability<C extends Chain = Chain> {
+  /** Every limit the engine's key may use now. Empty when the Approvers gave it none. */
+  readLimits(): Promise<Result<AllowanceLimit[], DispatchError>>;
+  /** What `call` would draw, or null when no allowance could pay it (not a plain transfer, or a recipient the Signer would refuse). Pure. */
+  drawOf(call: CallForChain<C>): AllowanceDraw | null;
+  /**
+   * One PreparedTransaction per payment, in order, exactly as
+   * `ChainHandler.prepare` answers, to be signed by the proposer. Simulated
+   * first: anything the chain would refuse is an error here, while nothing
+   * has been signed or sent and the payment can still become a Proposal.
+   */
+  prepare(payments: AllowancePayment<C>[]): Promise<Result<PreparedTransaction[], DispatchError>>;
+  /** What sending `calls` this way costs the engine's key, beyond the payments (fees, and rent on Solana). May over-ask, never under-ask (ADR-0043). */
+  estimateCost(calls: CallForChain<C>[]): Promise<Result<Balance, DispatchError>>;
+}
+
 /**
  * ADR-0054, optional: only a chain with a multisig Sender implements it —
  * its presence is the capability, like `prepareReplacement` (ADR-0037) and
@@ -203,6 +229,8 @@ export interface ApprovalCapability<C extends Chain = Chain> {
   ): Promise<Result<ApprovalCost, DispatchError>>;
   /** Optional: reclaims what a finished Proposal still locks (Squads rent). */
   closeProposal?(proposal: Proposal): Promise<Result<void, DispatchError>>;
+  /** ADR-0069, optional: present only when the operator turned the allowance on for this Sender. */
+  readonly allowance?: AllowanceCapability<C>;
 }
 
 /**

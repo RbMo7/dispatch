@@ -145,7 +145,13 @@ const FIELDS: Record<string, { required: readonly string[]; optional: readonly s
   single: { required: ['address'], optional: ['mode'] },
   squads: {
     required: ['mode', 'multisig', 'memberKey'],
-    optional: ['approvalDeadlineMs', 'approvalRewatchWindowMs', 'approvers'],
+    optional: [
+      'approvalDeadlineMs',
+      'approvalRewatchWindowMs',
+      'allowance',
+      'spendingLimits',
+      'approvers',
+    ],
   },
   safe: {
     required: ['mode', 'safe', 'executor'],
@@ -155,6 +161,7 @@ const FIELDS: Record<string, { required: readonly string[]; optional: readonly s
       'approvalDeadlineMs',
       'approvalRewatchWindowMs',
       'bundleLimit',
+      'allowance',
       'approvers',
     ],
   },
@@ -270,6 +277,26 @@ function parseSenderEntry(
     }
     return String(value);
   };
+  const flag = (key: string): string => {
+    const value = entry[key];
+    if (value === undefined) return '';
+    if (typeof value !== 'boolean')
+      fail(`${key} must be true or false, got ${JSON.stringify(value)}`);
+    return value === true ? 'true' : '';
+  };
+  /** A list of addresses, in the comma-separated form its variable takes. */
+  const addressList = (key: string): string => {
+    const value = entry[key];
+    if (value === undefined) return '';
+    if (
+      !Array.isArray(value) ||
+      !value.every((item) => typeof item === 'string' && parsePublicKey(item))
+    ) {
+      fail(`${key} must be a list of base58 Solana addresses, got ${JSON.stringify(value)}`);
+      return '';
+    }
+    return value.join(',');
+  };
   const solanaAddress = (key: string): string => {
     const value = text(key);
     if (value && !parsePublicKey(value))
@@ -334,6 +361,8 @@ function parseSenderEntry(
             memberAddress: solanaAddress('memberKey'),
             approvalDeadlineMs: whole('approvalDeadlineMs'),
             approvalRewatchWindowMs: whole('approvalRewatchWindowMs'),
+            allowance: flag('allowance'),
+            spendingLimits: addressList('spendingLimits'),
           }
         : {
             senderMode: '',
@@ -342,6 +371,8 @@ function parseSenderEntry(
             memberAddress: '',
             approvalDeadlineMs: '',
             approvalRewatchWindowMs: '',
+            allowance: '',
+            spendingLimits: '',
           };
     spec = {
       chain,
@@ -363,6 +394,7 @@ function parseSenderEntry(
             approvalDeadlineMs: whole('approvalDeadlineMs'),
             approvalRewatchWindowMs: whole('approvalRewatchWindowMs'),
             bundleLimit: whole('bundleLimit'),
+            allowance: flag('allowance'),
           }
         : {
             senderMode: '',
@@ -374,6 +406,7 @@ function parseSenderEntry(
             approvalDeadlineMs: '',
             approvalRewatchWindowMs: '',
             bundleLimit: '',
+            allowance: '',
           };
     spec = {
       chain,
@@ -406,6 +439,8 @@ function ignoredVariables(chain: Chain, variables: SenderVariables): string[] {
       ...set('SOLANA_SENDER_MODE', v.senderMode),
       ...set('SOLANA_MULTISIG_ADDRESS', v.multisigAddress),
       ...set('SOLANA_MULTISIG_MEMBER_ADDRESS', v.memberAddress),
+      ...set('SOLANA_MULTISIG_ALLOWANCE', v.allowance),
+      ...set('SOLANA_MULTISIG_SPENDING_LIMITS', v.spendingLimits),
     ];
   }
   const v = variables.base;
@@ -414,6 +449,7 @@ function ignoredVariables(chain: Chain, variables: SenderVariables): string[] {
     ...set('BASE_SENDER_MODE', v.senderMode),
     ...set('BASE_SAFE_ADDRESS', v.safeAddress),
     ...set('BASE_SAFE_EXECUTOR_ADDRESS', v.safeExecutorAddress),
+    ...set('BASE_SAFE_ALLOWANCE', v.allowance),
   ];
 }
 

@@ -1,6 +1,7 @@
 import { zeroAddress, type Address } from 'viem';
 
-import type { PolicyRead } from '../../../signer/client.js';
+import type { PolicyRead, SignerPins } from '../../../signer/client.js';
+import { ALLOWANCE_MODULES } from './safe-allowance.js';
 import type { BaseSafeConfig } from './safe-config.js';
 import type { SafeOnChainState } from './safe-reads.js';
 import { SafeTxServiceError, type SafeTxServiceClient } from './tx-service-client.js';
@@ -39,9 +40,12 @@ export class SafeStartupError extends Error {
 /**
  * ADR-0051: fails loudly, before anything is sent, on a Safe the engine
  * cannot safely act for. Throws `SafeStartupError` listing every failed
- * check; on success returns the warnings (data, so the caller logs them).
+ * check; on success returns the warnings (data, so the caller logs them) and,
+ * when the Signer was asked, what it pins the executor's key to.
  */
-export async function runSafeStartupChecks(deps: SafeStartupDeps): Promise<{ warnings: string[] }> {
+export async function runSafeStartupChecks(
+  deps: SafeStartupDeps,
+): Promise<{ warnings: string[]; signerPins?: SignerPins }> {
   const { config, service } = deps;
   const failures: SafeStartupFailure[] = [];
   const warnings: string[] = [];
@@ -100,9 +104,14 @@ export async function runSafeStartupChecks(deps: SafeStartupDeps): Promise<{ war
           `the Safe has a guard (${chain.guard}): a guard can revert execTransaction, and the engine cannot see why`,
         );
       }
-      if (chain.modules.length > 0) {
+      // ADR-0069: with the allowance on, Safe's own allowance module is what the operator asked for.
+      const modules = chain.modules.filter(
+        (module) =>
+          !config.allowance || !ALLOWANCE_MODULES.some((known) => sameAddress(known, module)),
+      );
+      if (modules.length > 0) {
         warnings.push(
-          `the Safe has ${chain.modules.length} module(s) enabled (${chain.modules.join(', ')}): a module can move funds without owner approvals`,
+          `the Safe has ${modules.length} module(s) enabled (${modules.join(', ')}): a module can move funds without owner approvals`,
         );
       }
 
@@ -147,6 +156,12 @@ export async function runSafeStartupChecks(deps: SafeStartupDeps): Promise<{ war
         `the Signer's policy for ${config.executorAddress} allows chain ${chainIds?.join(', ') ?? 'any'}, which does not include BASE_CHAIN_ID ${deps.chainId}: set policy.chainIds to include it`,
       );
     }
+    if (config.allowance && !signer.pins.allowSpendingLimit) {
+      fail(
+        'signer allows the allowance',
+        `BASE_SAFE_ALLOWANCE is on, but the Signer's policy for ${config.executorAddress} does not set allowSpendingLimit, so it would refuse every allowance payment: set policy.allowSpendingLimit to true for this key in the Signer's config, or turn the allowance off (docs/self-hosting/multisig.md)`,
+      );
+    }
   }
 
   if (config.apiKey === undefined) {
@@ -156,7 +171,7 @@ export async function runSafeStartupChecks(deps: SafeStartupDeps): Promise<{ war
   }
 
   if (failures.length > 0) throw new SafeStartupError(failures);
-  return { warnings };
+  return { warnings, ...(signer?.kind === 'pins' ? { signerPins: signer.pins } : {}) };
 }
 
 async function crossCheckService(

@@ -565,6 +565,18 @@ export class InMemoryDispatchStore implements DispatchStore {
     );
   }
 
+  listAllowanceInFlight(sender: SenderRef): Promise<Transaction[]> {
+    return Promise.resolve(
+      [...this.transactions.values()].filter(
+        (t) =>
+          t.status === 'PENDING' &&
+          t.chain === sender.chain &&
+          t.proposalId === null &&
+          this.dispatches.get(t.dispatchId)?.senderAddress === sender.address,
+      ),
+    );
+  }
+
   touchClaims(dispatchIds: string[]): Promise<void> {
     for (const id of dispatchIds) {
       const dispatch = this.dispatches.get(id);

@@ -1,6 +1,7 @@
 import type { Config, Env } from '../config.js';
 import type { Chain } from '../domain/chain.js';
 import type { Balance } from '../chain-handler/chain-handler.js';
+import type { AllowanceLimit } from '../domain/allowance.js';
 import type { DispatchError } from '../domain/errors.js';
 import type { KnownAsset } from '../domain/known-asset.js';
 import type { ForeignActivity } from '../domain/sender.js';
@@ -94,6 +95,8 @@ export type CheckContext = {
   /** Absent where the place has no Signer. */
   signer?: { readPins: (address: string) => Promise<PolicyRead> };
   multisigStartup: (sender: SenderSetup) => Promise<MultisigStartup>;
+  /** ADR-0069: the spending limits of a Multisig Sender whose allowance is on. */
+  allowanceLimits: (sender: SenderSetup) => Promise<Result<AllowanceLimit[], DispatchError>>;
   apiEnvironment: () => Promise<ApiEnvironment>;
   consoleBuilt: () => boolean;
   now: () => Date;

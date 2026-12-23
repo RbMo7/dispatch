@@ -4,6 +4,7 @@ import type { DispatchError } from '../../domain/errors.js';
 import type { ChainProposalRef, Proposal } from '../../domain/proposal.js';
 import { ok, type Result } from '../../domain/result.js';
 import type {
+  AllowanceCapability,
   ApprovalCapability,
   ApprovalCost,
   BuiltProposal,
@@ -23,6 +24,8 @@ export class FakeApproval<C extends Chain = Chain> implements ApprovalCapability
   proposerAddress = 'proposer-key';
   openProposalLimit = Number.POSITIVE_INFINITY;
   watchIntervalMs?: number;
+  /** ADR-0069: unset, as for a Sender whose allowance is off. */
+  allowance?: AllowanceCapability<C>;
 
   /** Largest bundle `planBundles` makes by default; Infinity puts a Dispatch in one Proposal. */
   bundleSize = Number.POSITIVE_INFINITY;

@@ -25,6 +25,7 @@ import { err, ok, type Result } from '../../../domain/result.js';
 import { logger as defaultLogger } from '../../../logger.js';
 import type { SignerClient } from '../../../signer/client.js';
 import type {
+  AllowanceCapability,
   ApprovalCapability,
   ApprovalCost,
   BuiltProposal,
@@ -33,7 +34,7 @@ import type {
   SignedProposal,
 } from '../../chain-handler.js';
 import { extractMessage, isBlockhashExpiryMessage, mapSolanaFailure } from '../error-mapping.js';
-import { createdTokenAccount, toTransactionInstructions } from '../instruction-codec.js';
+import { toTransactionInstructions } from '../instruction-codec.js';
 import { AssetRegistry, type AssetLookup } from '../../../asset-registry/asset-registry.js';
 import { NATIVE_ASSET_SYMBOL } from '../known-tokens.js';
 import {
@@ -44,7 +45,7 @@ import {
   encodeUnsignedTransaction,
   EXPIRY_MARGIN_BLOCKS,
 } from '../solana-chain-handler.js';
-import { tokenAccountRent } from '../token-account-rent.js';
+import { missingTokenAccountRent } from '../token-account-rent.js';
 import {
   decodeMultisigAccount,
   MULTISIG_READ_COMMITMENT,
@@ -88,8 +89,6 @@ export const MAX_TRANSFERS_PER_PROPOSAL = 12;
 const LAMPORTS_PER_SIGNATURE = 5_000;
 /** The compute-unit limit set (only alongside a priority fee) on a propose transaction: two Squads instructions that create accounts. */
 const CREATE_COMPUTE_UNIT_LIMIT = 400_000;
-/** `getMultipleAccountsInfo`'s per-call cap. */
-const MAX_ACCOUNTS_PER_LOOKUP = 100;
 /** An index only used to measure sizes: a transaction index is a u64 whatever its value. */
 const PROBE_INDEX = 1n;
 /** An execute asks for the largest heap frame: the default 32 KB fails a bundle of SPL transfers from 18 up (spike #70). */
@@ -128,6 +127,8 @@ export type SquadsApprovalDeps = {
   /** The validated #73 config: the multisig, its vault (the Sender) and the member key. */
   multisig: Pick<SolanaMultisigConfig, 'multisigAddress' | 'memberAddress' | 'vaultAddress'>;
   assets?: AssetLookup<'solana'>;
+  /** ADR-0069: present when the operator turned the allowance on. */
+  allowance?: AllowanceCapability<'solana'>;
   /** Opt-in priority fee in micro-lamports per compute unit for the propose transaction (ADR-0003). Default none. */
   computeUnitPriceMicroLamports?: number;
   /** How often `submitProposal` checks the transaction's status. The devnet RPC has no websocket, so it polls. */
@@ -197,6 +198,7 @@ export class SquadsApproval implements ApprovalCapability<'solana'> {
   readonly openProposalLimit = Number.POSITIVE_INFINITY;
   /** Who holds what, for the Funding Check's INSUFFICIENT_FUNDS detail (#76): the vault pays out, the member key pays fees and rent. */
   readonly holders = { sender: 'vault', proposer: 'memberKey' } as const;
+  readonly allowance?: AllowanceCapability<'solana'>;
 
   private readonly connection: SquadsConnection;
   private readonly signerClient: Pick<SignerClient, 'requestSignature'>;
@@ -219,6 +221,7 @@ export class SquadsApproval implements ApprovalCapability<'solana'> {
     this.member = new PublicKey(deps.multisig.memberAddress);
     this.proposerAddress = deps.multisig.memberAddress;
     this.vault = deps.multisig.vaultAddress;
+    if (deps.allowance) this.allowance = deps.allowance;
     this.assets = deps.assets ?? AssetRegistry.of([]).forChain('solana');
     this.computeUnitPrice = deps.computeUnitPriceMicroLamports ?? 0;
     if (!Number.isSafeInteger(this.computeUnitPrice) || this.computeUnitPrice < 0) {
@@ -511,7 +514,8 @@ export class SquadsApproval implements ApprovalCapability<'solana'> {
           proposalAccountSize(account.members.length),
         ),
       );
-      ataRent = await this.missingTokenAccountRent(calls, ataSeen);
+      // Paid by the vault: an idempotent create is part of every payment-built token transfer.
+      ataRent = await missingTokenAccountRent(this.connection, calls, ataSeen);
     } catch (cause) {
       return err(rpcError('failed to price the Proposal', cause));
     }
@@ -544,51 +548,6 @@ export class SquadsApproval implements ApprovalCapability<'solana'> {
       cost: { fee, rent, ataRent },
       account,
     });
-  }
-
-  /**
-   * Rent the vault pays for recipient token accounts that do not exist yet
-   * (an idempotent create is part of every payment-built token transfer).
-   * Over-asks rather than under-asks. `seen` records accounts already priced,
-   * so one account two payments create is priced once.
-   */
-  private async missingTokenAccountRent(
-    calls: SolanaCall[],
-    seen: Map<string, bigint>,
-  ): Promise<bigint> {
-    const created = new Map<string, { mint: string; tokenProgram: string }>();
-    for (const call of calls) {
-      const account = createdTokenAccount(call);
-      if (account && !seen.has(account.account)) created.set(account.account, account);
-    }
-    const keys = [...created.keys()];
-    const rentByMint = new Map<string, bigint>();
-    let total = 0n;
-    for (let i = 0; i < keys.length; i += MAX_ACCOUNTS_PER_LOOKUP) {
-      const batch = keys.slice(i, i + MAX_ACCOUNTS_PER_LOOKUP);
-      const infos = await this.connection.getMultipleAccountsInfo(
-        batch.map((k) => new PublicKey(k)),
-      );
-      for (const [j, info] of infos.entries()) {
-        const key = batch[j]!;
-        seen.set(key, 0n);
-        if (info) continue; // already exists: nothing to create
-        const { mint, tokenProgram } = created.get(key)!;
-        let rent = rentByMint.get(mint);
-        if (rent === undefined) {
-          rent = BigInt(
-            await tokenAccountRent(
-              this.connection,
-              new PublicKey(mint),
-              new PublicKey(tokenProgram),
-            ),
-          );
-          rentByMint.set(mint, rent);
-        }
-        total += rent;
-      }
-    }
-    return total;
   }
 
   // ---- signing -----------------------------------------------------------------------------

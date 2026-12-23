@@ -33,6 +33,8 @@ const NO_VARIABLES: SenderVariables = {
     memberAddress: '',
     approvalDeadlineMs: '',
     approvalRewatchWindowMs: '',
+    allowance: '',
+    spendingLimits: '',
   },
   base: {
     senderMode: '',
@@ -44,6 +46,7 @@ const NO_VARIABLES: SenderVariables = {
     approvalDeadlineMs: '',
     approvalRewatchWindowMs: '',
     bundleLimit: '',
+    allowance: '',
   },
 };
 
@@ -226,6 +229,43 @@ describe('parseSendersConfig with a senders file', () => {
     ]);
   });
 
+  it("takes a Squads Sender's spending limits as a list of addresses (ADR-0069)", () => {
+    const squads = (spendingLimits: unknown) => ({
+      solana: {
+        senders: {
+          t: {
+            mode: 'squads',
+            multisig: MULTISIG.toBase58(),
+            memberKey: MEMBER,
+            allowance: true,
+            spendingLimits,
+          },
+        },
+      },
+    });
+    const [chain] = fromFile(squads([APPROVER, MEMBER]), ['solana']).chains;
+    expect(chain?.senders[0]?.settings).toMatchObject({ spendingLimits: `${APPROVER},${MEMBER}` });
+    expect(() => fromFile(squads(APPROVER), ['solana'])).toThrow(
+      /spendingLimits must be a list of base58 Solana addresses/,
+    );
+    expect(() => fromFile(squads(['nope']), ['solana'])).toThrow(/spendingLimits must be a list/);
+  });
+
+  it('turns the allowance on only for a Multisig Sender that says so (ADR-0069)', () => {
+    const settingsWith = (allowance: boolean) =>
+      fromFile({
+        solana: {
+          senders: {
+            t: { mode: 'squads', multisig: MULTISIG.toBase58(), memberKey: MEMBER, allowance },
+          },
+        },
+        base: { senders: { t: { mode: 'safe', safe: SAFE, executor: EXECUTOR, allowance } } },
+      }).chains.map(({ senders }) => senders[0]?.settings.allowance);
+
+    expect(settingsWith(true)).toEqual(['true', 'true']);
+    expect(settingsWith(false)).toEqual(['', '']);
+  });
+
   it('leaves the default unset when the file names none', () => {
     const config = fromFile({ base: { senders: { payouts: { address: BASE_HOT } } } }, ['base']);
     expect(config.chains[0]?.default).toBeNull();
@@ -373,6 +413,24 @@ describe('parseSendersConfig rejects a senders file', () => {
         ['base'],
       ),
     ).toEqual(['base sender "vault": bundleLimit must be a positive whole number, got 0']);
+  });
+
+  it('with an allowance that is not true or false, or on a plain Sender', () => {
+    expect(
+      problemsOf({ base: { senders: { payouts: { address: BASE_HOT, allowance: true } } } }, [
+        'base',
+      ]),
+    ).toEqual(['base sender "payouts": "allowance" is not a field of a single Sender']);
+    expect(
+      problemsOf(
+        {
+          base: {
+            senders: { vault: { mode: 'safe', safe: SAFE, executor: EXECUTOR, allowance: 'yes' } },
+          },
+        },
+        ['base'],
+      ),
+    ).toEqual(['base sender "vault": allowance must be true or false, got "yes"']);
   });
 
   it('with approver labels on a plain Sender, or labels that are not addresses and short names', () => {

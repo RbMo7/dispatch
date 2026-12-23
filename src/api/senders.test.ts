@@ -6,6 +6,7 @@ import type { Chain } from '../domain/chain.js';
 import type { ForeignActivity } from '../domain/sender.js';
 import { err, ok } from '../domain/result.js';
 import { InMemoryDispatchStore } from '../repository/in-memory-dispatch-store.js';
+import type { AllowanceLimit } from '../domain/allowance.js';
 import type { SignerKeyRecord } from '../repository/dispatch-store.js';
 import type { SignerPins } from '../signer/client.js';
 import { cachedSenders, type SenderConfig, type SenderReads } from './senders.js';
@@ -62,6 +63,8 @@ function fakeReads(options: {
   threshold?: Partial<Record<Chain, number>>;
   committed?: Record<string, { asset: string; amount: string }[]>;
   foreign?: Record<string, ForeignActivity>;
+  /** Per Sender: its limits, or 'unreadable'. A Sender without an entry has its allowance off. */
+  allowance?: Record<string, AllowanceLimit[] | 'unreadable'>;
   clock?: { now: number };
 }) {
   const calls = { getBalance: 0, getSignerKey: 0 };
@@ -87,6 +90,13 @@ function fakeReads(options: {
     },
     listCommitted: (chain, holder) =>
       Promise.resolve(options.committed?.[`${chain}:${holder}`] ?? []),
+    readAllowance: (_chain, address) => {
+      const limits = options.allowance?.[address];
+      if (limits === undefined) return Promise.resolve(null);
+      return Promise.resolve(
+        limits === 'unreadable' ? err({ code: 'RPC_UNAVAILABLE', message: SECRET }) : ok(limits),
+      );
+    },
     foreignActivity: (_chain, address, since) => {
       const activity = options.foreign?.[address];
       return Promise.resolve(activity && activity.lastSeenAt >= since ? activity : null);
@@ -219,7 +229,12 @@ describe('GET /v1/senders (#111)', () => {
           network: 'devnet',
           mode: 'squads',
           address: 'Vault111',
-          multisig: { address: 'Multisig111', threshold: 2, engineKey: 'Member111' },
+          multisig: {
+            address: 'Multisig111',
+            threshold: 2,
+            engineKey: 'Member111',
+            allowance: null,
+          },
           balances: [
             {
               holder: 'vault',
@@ -244,6 +259,77 @@ describe('GET /v1/senders (#111)', () => {
           foreignActivity: null,
         },
       ],
+    });
+  });
+
+  describe('the allowance (ADR-0069)', () => {
+    const PAYROLL = '0x7499BC37AcA4f0F4a7A982Afdfea340AfDd74e6A';
+    const limit = (over: Partial<AllowanceLimit>): AllowanceLimit => ({
+      id: 'limit',
+      token: 'SOL',
+      asset: 'SOL',
+      amount: '100',
+      remaining: '40',
+      resetsAt: null,
+      recipients: null,
+      ...over,
+    });
+    const allowanceOf = async (config: SenderConfig, options: Parameters<typeof fakeReads>[0]) => {
+      const response = await getSenders([config], fakeReads(options).reads);
+      const [sender] = response.json<{ senders: { multisig: { allowance: unknown } }[] }>().senders;
+      return { allowance: sender?.multisig.allowance, body: response.body };
+    };
+
+    it('reports what is left of each limit, when it refills and whom it may pay', async () => {
+      const { allowance } = await allowanceOf(squads, {
+        allowance: {
+          Vault111: [
+            limit({ resetsAt: new Date('2026-11-02T00:00:00.000Z'), recipients: ['Ana', 'Ben'] }),
+            limit({ asset: 'UnknownMint111' }),
+          ],
+        },
+      });
+      expect(allowance).toEqual({
+        limits: [
+          {
+            asset: 'SOL',
+            decimals: 9,
+            amount: '100',
+            remaining: '40',
+            resetsAt: '2026-11-02T00:00:00.000Z',
+            recipients: ['Ana', 'Ben'],
+          },
+          {
+            asset: 'UnknownMint111',
+            amount: '100',
+            remaining: '40',
+            resetsAt: null,
+            recipients: null,
+          },
+        ],
+      });
+    });
+
+    it("narrows the recipients to the Signer's own list, as the worker last read it", async () => {
+      const pins = {
+        address: '0xexecutor',
+        curve: 'secp256k1' as const,
+        allowSpendingLimit: true as const,
+        allowedRecipients: [PAYROLL.toLowerCase()],
+      };
+      const { allowance } = await allowanceOf(safe, {
+        signerKeys: { '0xExecutor': pinned('base', pins) },
+        allowance: { '0xSafe': [limit({ asset: 'ETH' })] },
+      });
+      expect(allowance).toMatchObject({ limits: [{ recipients: [PAYROLL] }] });
+    });
+
+    it("reports a failed read by its kind alone, without the RPC's own message", async () => {
+      const { allowance, body } = await allowanceOf(safe, {
+        allowance: { '0xSafe': 'unreadable' },
+      });
+      expect(allowance).toEqual({ error: 'RPC_UNAVAILABLE' });
+      expect(body).not.toContain(SECRET);
     });
   });
 

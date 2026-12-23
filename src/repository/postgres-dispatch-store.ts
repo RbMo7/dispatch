@@ -1231,6 +1231,22 @@ export class PostgresDispatchStore implements DispatchStore {
     return rows.map(toTransaction);
   }
 
+  async listAllowanceInFlight(sender: SenderRef): Promise<Transaction[]> {
+    const rows = await this.db
+      .select({ transaction: transactions })
+      .from(transactions)
+      .innerJoin(dispatches, eq(dispatches.id, transactions.dispatchId))
+      .where(
+        and(
+          eq(transactions.status, 'PENDING'),
+          eq(transactions.chain, sender.chain),
+          isNull(transactions.proposalId),
+          eq(dispatches.senderAddress, sender.address),
+        ),
+      );
+    return rows.map((row) => toTransaction(row.transaction));
+  }
+
   async touchClaims(dispatchIds: string[]): Promise<void> {
     if (dispatchIds.length === 0) return;
     await this.db

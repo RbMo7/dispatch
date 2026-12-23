@@ -43,13 +43,9 @@ import type {
 import { deriveAssociatedTokenAddress } from './account-resolution.js';
 import { solanaEffectsFrom } from './effects.js';
 import { extractMessage, isBlockhashExpiryMessage, mapSolanaFailure } from './error-mapping.js';
-import { tokenAccountRent } from './token-account-rent.js';
+import { missingTokenAccountRent } from './token-account-rent.js';
 import { validateGenericCall } from './contract-call.js';
-import {
-  createdTokenAccount,
-  isNativeTransferCall,
-  toTransactionInstructions,
-} from './instruction-codec.js';
+import { isNativeTransferCall, toTransactionInstructions } from './instruction-codec.js';
 import { NATIVE_ASSET_SYMBOL } from './known-tokens.js';
 import { payoutRefusal } from './token-reads.js';
 import {
@@ -104,8 +100,6 @@ const MAX_BUNDLE_SIZE = 8;
 const MAX_COMPUTE_UNITS = 1_400_000;
 /** The base fee per signature; every transaction the engine builds has exactly one (the Sender's). */
 const LAMPORTS_PER_SIGNATURE = 5_000;
-/** `getMultipleAccountsInfo`'s per-call cap. */
-const MAX_ACCOUNTS_PER_LOOKUP = 100;
 /** Headroom over simulated usage (#37): real execution can differ slightly from the simulation, and running out fails the transaction. */
 const COMPUTE_UNIT_MARGIN = 1.1;
 /** ComputeBudget's SetComputeUnitLimit and SetComputeUnitPrice instruction discriminators. */
@@ -1053,36 +1047,8 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       1_000_000n;
     let lamports = transactions * (BigInt(LAMPORTS_PER_SIGNATURE) + priorityFee);
 
-    const created = new Map<string, { mint: string; tokenProgram: string }>();
-    for (const call of calls) {
-      const account = createdTokenAccount(call);
-      if (account) created.set(account.account, account);
-    }
     try {
-      const keys = [...created.keys()];
-      const rentByMint = new Map<string, bigint>();
-      for (let i = 0; i < keys.length; i += MAX_ACCOUNTS_PER_LOOKUP) {
-        const batch = keys.slice(i, i + MAX_ACCOUNTS_PER_LOOKUP);
-        const infos = await this.connection.getMultipleAccountsInfo(
-          batch.map((k) => new PublicKey(k)),
-        );
-        for (const [j, info] of infos.entries()) {
-          if (info) continue; // already exists: nothing to create
-          const { mint, tokenProgram } = created.get(batch[j]!)!;
-          let rent = rentByMint.get(mint);
-          if (rent === undefined) {
-            rent = BigInt(
-              await tokenAccountRent(
-                this.connection,
-                new PublicKey(mint),
-                new PublicKey(tokenProgram),
-              ),
-            );
-            rentByMint.set(mint, rent);
-          }
-          lamports += rent;
-        }
-      }
+      lamports += await missingTokenAccountRent(this.connection, calls);
     } catch (cause) {
       return err({
         code: 'RPC_UNAVAILABLE',

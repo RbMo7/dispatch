@@ -57,6 +57,8 @@ export const configFrom = (env: Env) => ({
       memberAddress: env.SOLANA_MULTISIG_MEMBER_ADDRESS ?? '',
       approvalDeadlineMs: env.SOLANA_APPROVAL_DEADLINE_MS ?? '',
       approvalRewatchWindowMs: env.SOLANA_APPROVAL_REWATCH_WINDOW_MS ?? '',
+      allowance: env.SOLANA_MULTISIG_ALLOWANCE ?? '',
+      spendingLimits: env.SOLANA_MULTISIG_SPENDING_LIMITS ?? '',
     },
     /** Comma-separated `SYMBOL:mint:decimals` list — parsed via known-tokens.ts's parseSolanaKnownTokens. */
     knownTokens: env.SOLANA_KNOWN_TOKENS ?? '',
@@ -90,6 +92,7 @@ export const configFrom = (env: Env) => ({
       approvalDeadlineMs: env.BASE_APPROVAL_DEADLINE_MS ?? '',
       approvalRewatchWindowMs: env.BASE_APPROVAL_REWATCH_WINDOW_MS ?? '',
       bundleLimit: env.BASE_SAFE_BUNDLE_LIMIT ?? '',
+      allowance: env.BASE_SAFE_ALLOWANCE ?? '',
     },
     /** Comma-separated `SYMBOL:contractAddress:decimals` list — parsed via known-tokens.ts's parseBaseKnownTokens. */
     knownTokens: env.BASE_KNOWN_TOKENS ?? '',

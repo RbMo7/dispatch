@@ -53,6 +53,10 @@ export function entryFromVariables(sender: SenderSetup, config: Config): SenderE
         approvalDeadlineMs: raw.approvalDeadlineMs,
         approvalRewatchWindowMs: raw.approvalRewatchWindowMs,
       }),
+      ...(multisig.config.allowance ? { allowance: true } : {}),
+      ...(multisig.config.spendingLimits.length > 0
+        ? { spendingLimits: multisig.config.spendingLimits }
+        : {}),
     };
   }
   if (multisig?.kind === 'safe') {
@@ -67,6 +71,7 @@ export function entryFromVariables(sender: SenderSetup, config: Config): SenderE
         approvalRewatchWindowMs: raw.approvalRewatchWindowMs,
         bundleLimit: raw.bundleLimit,
       }),
+      ...(multisig.config.allowance ? { allowance: true } : {}),
     };
   }
   return { address: sender.chain === 'base' ? getAddress(accounts.address) : accounts.address };
