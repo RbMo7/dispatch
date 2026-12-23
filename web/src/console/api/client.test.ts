@@ -255,16 +255,31 @@ describe('the API client', () => {
                 readAt: '2026-11-01T09:14:02.511Z',
               },
             },
+            {
+              ...base,
+              signerKey: {
+                address: '0x8b21c7D90e4A1f3b5C6d2E9a07B4f81c3D5e44fe',
+                curve: 'secp256k1',
+                maxFeePerTransaction: '1000000000000000',
+                requireSignedPayments: ['MCowBQYDK2VwAyEA'],
+                readAt: '2026-11-01T09:14:02.511Z',
+              },
+            },
           ],
         },
       },
     });
-    const [unread, read] = await createApiClient('t', () => {}, fetcher).listSenders();
+    const [unread, read, signed] = await createApiClient('t', () => {}, fetcher).listSenders();
     expect(unread!.signerKey).toEqual({ ok: false, error: 'the worker has not read this key yet' });
     expect(read!.signerKey).toMatchObject({
       ok: true,
-      value: { curve: 'secp256k1', readAt: '2026-11-01T09:14:02.511Z' },
+      value: {
+        curve: 'secp256k1',
+        signedPaymentsOnly: false,
+        readAt: '2026-11-01T09:14:02.511Z',
+      },
     });
+    expect(signed!.signerKey).toMatchObject({ ok: true, value: { signedPaymentsOnly: true } });
   });
 
   it('reads the nonces another sender used in a Base Sender, and refuses a range that is not two nonces', async () => {

@@ -228,6 +228,8 @@ export interface ManagedDetail {
   retryPolicy?: boolean;
   /** Only on a Bulk Call. */
   bulkCall?: BulkCallSettings | null;
+  /** Only on a Dispatch sent as a signed payment list (ADR-0070). */
+  signedPayments?: { issuedAt: Date; expiresAt: Date } | null;
 }
 
 export interface RelayDetail {

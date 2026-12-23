@@ -573,8 +573,9 @@ function managedFlow(
     stages.push(
       stage('branch-failed', `Abandoned, ${n(abandoned.length)}`, {
         ...(at && { at: clock.time(at) }),
-        detail:
-          'No answer from the chain before the timeout. These may still land, so check before sending them again.',
+        detail: abandoned.every((i) => i.error?.code === 'ALREADY_SENT')
+          ? 'The chain already has a transaction for each of these. Look them up before sending them again.'
+          : 'No answer from the chain before the timeout. These may still land, so check before sending them again.',
         links: [{ label: 'Show in Items', items: 'abandoned' }],
       }),
     );
@@ -784,7 +785,7 @@ function fundingShortfall(unfunded: readonly Item[], ctx: ErrorContext): Text {
 }
 
 function outcomeDetail(item: Item, chain: Chain, ctx: ErrorContext): Text {
-  if (item.status === 'abandoned') {
+  if (item.status === 'abandoned' && item.error?.code !== 'ALREADY_SENT') {
     return item.error?.code === 'APPROVAL_TIMEOUT'
       ? 'Nobody approved it in time.'
       : 'No answer from the chain before the timeout. It may still land, so check before sending it again.';

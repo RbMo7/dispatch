@@ -306,6 +306,12 @@ function SignerBlock({ sender }: { sender: Sender }) {
                 : 'Any'}
             </dd>
           </div>
+          {sender.signerKey.value.signedPaymentsOnly && (
+            <div className={styles.kvRow}>
+              <dt>{sender.mode === 'single' ? 'Pays' : 'Allowance pays'}</dt>
+              <dd>Only payments you signed</dd>
+            </div>
+          )}
           {sender.mode !== 'single' && (
             <div className={styles.kvRow}>
               <dt>Pinned to</dt>

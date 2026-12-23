@@ -550,6 +550,14 @@ function Pane({
               ...(detail?.mode === 'managed' && detail.bulkCall
                 ? [{ label: 'Bulk Call', value: <BulkCallDetail bulk={detail.bulkCall} /> }]
                 : []),
+              ...(detail?.mode === 'managed' && detail.signedPayments
+                ? [
+                    {
+                      label: 'Signed list',
+                      value: `Signed ${full.format(detail.signedPayments.issuedAt)}, valid until ${full.format(detail.signedPayments.expiresAt)}`,
+                    },
+                  ]
+                : []),
             ]),
         { label: 'Created', value: full.format(loaded.summary.createdAt) },
         { label: 'Claimed', value: claimed ? full.format(claimed.at) : 'Not yet' },
