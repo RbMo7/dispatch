@@ -1,3 +1,4 @@
+import { networkId } from './api/network.js';
 import { cachedSenders } from './api/senders.js';
 import { setupReader } from './api/setup-routes.js';
 import { buildApp } from './app.js';
@@ -26,6 +27,8 @@ for (const sender of chainRegistry.senders) {
   }
 }
 
+const senderConfigs = await senderConfigsFor(chainRegistry, assets);
+
 const app = buildApp({
   store,
   chainRegistry,
@@ -35,10 +38,11 @@ const app = buildApp({
   assets,
   contracts: await loadContractRegistry(store),
   readToken: tokenReadersFor(chainRegistry),
-  listSenders: cachedSenders(
-    await senderConfigsFor(chainRegistry, assets),
-    senderReadsFor(chainRegistry, store),
-  ),
+  listSenders: cachedSenders(senderConfigs, senderReadsFor(chainRegistry, store)),
+  networkIdOf: (chain) => {
+    const sender = senderConfigs.find((config) => config.chain === chain);
+    return sender && networkId(sender.network);
+  },
   readSetup: setupReader({
     enabledChains: [...chainRegistry.handlers.keys()],
     listRecorded: () => store.listSetupChecks(),

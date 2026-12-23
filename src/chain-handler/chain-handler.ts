@@ -13,6 +13,7 @@ import type {
   Proposal,
 } from '../domain/proposal.js';
 import type { Result } from '../domain/result.js';
+import type { PaymentListUse } from '../signer/client.js';
 
 /**
  * Opaque to everything outside the Chain Handler that produced it
@@ -287,11 +288,13 @@ export interface ChainHandler<C extends Chain = Chain> {
    * Delegates to the Signer client (ADR-0002) — the Chain Handler is the
    * only thing that knows how to turn its own opaque UnsignedTransaction
    * into signer request bytes, and how to fold the returned signature back
-   * into a signed transaction.
+   * into a signed transaction. `paymentLists` (ADR-0070) goes to the Signer
+   * untouched: the signed payment lists this transaction's payments are from.
    */
   sign(
     prepared: PreparedTransaction,
     senderAddress: string,
+    paymentLists?: readonly PaymentListUse[],
   ): Promise<Result<SignedTransaction, DispatchError>>;
 
   /**

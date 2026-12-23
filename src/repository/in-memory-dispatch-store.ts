@@ -92,6 +92,12 @@ export class InMemoryDispatchStore implements DispatchStore {
   /** Injectable so orchestration tests (e.g. the ABANDONED timeout) can control elapsed time deterministically. */
   constructor(private readonly now: () => Date = () => new Date()) {}
 
+  findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null> {
+    return Promise.resolve(
+      [...this.dispatches.values()].find((d) => d.idempotencyKey === idempotencyKey) ?? null,
+    );
+  }
+
   createDispatch<C extends Chain>(input: NewDispatchInput<C>): Promise<Dispatch<C>> {
     const existing = [...this.dispatches.values()].find(
       (dispatch) => dispatch.idempotencyKey === input.idempotencyKey,
@@ -108,6 +114,7 @@ export class InMemoryDispatchStore implements DispatchStore {
       status: input.hold?.length ? 'held' : 'queued',
       retryPolicy: input.retryPolicy,
       bulkCall: input.bulkCall ?? null,
+      signedPayments: input.signedPayments ?? null,
       createdAt: this.now(),
       claimedAt: null,
       firstClaimedAt: null,
@@ -586,6 +593,7 @@ export class InMemoryDispatchStore implements DispatchStore {
   }
 
   recordCallFailure(input: NewFailedCallInput): Promise<Transaction> {
+    const abandoned = input.status === 'ABANDONED';
     const transaction: Transaction = {
       id: randomUUID(),
       dispatchId: input.dispatchId,
@@ -593,12 +601,12 @@ export class InMemoryDispatchStore implements DispatchStore {
       chain: input.chain,
       hash: null,
       signedBytes: null,
-      status: 'FAILED',
+      status: input.status ?? 'FAILED',
       error: input.error,
       broadcastAt: null,
-      abandonedAt: null,
+      abandonedAt: abandoned ? this.now() : null,
       confirmedAt: null,
-      failedAt: this.now(),
+      failedAt: abandoned ? null : this.now(),
       lastCheckedAt: null,
       lastBroadcastAt: null,
       sentAt: null,

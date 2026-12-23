@@ -2,7 +2,7 @@ import { hexToNumber, recoverAddress, size, slice, type Address, type Hex } from
 
 import type { Chain } from '../domain/chain.js';
 import type { Curve } from '../domain/curve.js';
-import type { DispatchError } from '../domain/errors.js';
+import type { DispatchError, DispatchErrorCode } from '../domain/errors.js';
 import { err, ok, type Result } from '../domain/result.js';
 import { DEFAULT_RPC_TIMEOUT_MS } from '../rpc-timeout.js';
 import { safeTransactionHash, type SafeTransaction } from './safe-transaction.js';
@@ -14,12 +14,17 @@ export type SafeSignRequest = {
   safeTransaction: SafeTransaction;
 };
 
+/** ADR-0070: a signed payment list, and the positions in it that a transaction pays. */
+export type PaymentListUse = { list: string; items: number[] };
+
 export type SignRequest = {
   chain: Chain;
   curve: Curve;
   address: string;
   /** ADR-0046: base64 of the chain's whole unsigned transaction, never a pre-computed hash, so the Signer can decode and police what it signs. */
   unsignedTransaction: string;
+  /** ADR-0070: the signed payment lists its payments come from. The Signer reads them only for a key that requires them. */
+  paymentLists?: readonly PaymentListUse[];
 };
 
 export type SignResponse = {
@@ -37,6 +42,10 @@ export type SignerPins = {
   allowSpendingLimit?: true;
   /** ADR-0069: the only recipients it may pay from one; absent for any. */
   allowedRecipients?: string[];
+  /** The most one transaction may cost the key in network fees, in base units. */
+  maxFeePerTransaction?: string;
+  /** ADR-0070: the key pays only from a payment list signed by one of these public keys. */
+  requireSignedPayments?: string[];
 };
 
 /**
@@ -188,6 +197,15 @@ export class SignerClient {
 }
 
 /**
+ * ADR-0070: a 409 is the Signer's own only with its exact `error`; anything
+ * else in front of it answering 409 is the Signer being unusable.
+ */
+const PAYMENT_ANSWERS: ReadonlyMap<string, DispatchErrorCode> = new Map([
+  ['not yet', 'SIGNER_NOT_YET'],
+  ['already sent', 'ALREADY_SENT'],
+]);
+
+/**
  * ADR-0046: only a 403 whose body is the Signer's own `{ error, reason }`
  * is a deliberate policy refusal. Any other 403 may come from a proxy or
  * WAF in front of it, so it joins 401, 5xx and the rest as the Signer
@@ -203,6 +221,9 @@ async function signerFailure(response: Response): Promise<DispatchError> {
       chainDetail: refusal,
     };
   }
+  const answer = response.status === 409 ? parseRefusal(text) : undefined;
+  const code = answer && PAYMENT_ANSWERS.get(answer.error);
+  if (code) return { code, message: `signer: ${answer.reason}` };
   return {
     code: 'SIGNER_UNREACHABLE',
     message: `signer responded with ${response.status}`,
@@ -222,6 +243,10 @@ function parseRefusal(text: string | undefined): { error: string; reason: string
   return typeof error === 'string' && typeof reason === 'string' ? { error, reason } : undefined;
 }
 
+function isStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
 function parsePins(text: string): SignerPins | undefined {
   let body: unknown;
   try {
@@ -238,6 +263,8 @@ function parsePins(text: string): SignerPins | undefined {
     allowedMultisig,
     allowSpendingLimit,
     allowedRecipients,
+    maxFeePerTransaction,
+    requireSignedPayments,
   } = body as Record<string, unknown>;
   if (typeof address !== 'string' || (curve !== 'secp256k1' && curve !== 'ed25519'))
     return undefined;
@@ -249,12 +276,8 @@ function parsePins(text: string): SignerPins | undefined {
   }
   if (allowedSafe !== undefined && typeof allowedSafe !== 'string') return undefined;
   if (allowedMultisig !== undefined && typeof allowedMultisig !== 'string') return undefined;
-  if (
-    allowedRecipients !== undefined &&
-    !(Array.isArray(allowedRecipients) && allowedRecipients.every((r) => typeof r === 'string'))
-  ) {
-    return undefined;
-  }
+  if (allowedRecipients !== undefined && !isStrings(allowedRecipients)) return undefined;
+  if (requireSignedPayments !== undefined && !isStrings(requireSignedPayments)) return undefined;
   return {
     address,
     curve,
@@ -262,6 +285,8 @@ function parsePins(text: string): SignerPins | undefined {
     ...(allowedSafe !== undefined ? { allowedSafe } : {}),
     ...(allowedMultisig !== undefined ? { allowedMultisig } : {}),
     ...(allowSpendingLimit === true ? { allowSpendingLimit } : {}),
-    ...(allowedRecipients !== undefined ? { allowedRecipients: allowedRecipients } : {}),
+    ...(allowedRecipients !== undefined ? { allowedRecipients } : {}),
+    ...(typeof maxFeePerTransaction === 'string' ? { maxFeePerTransaction } : {}),
+    ...(requireSignedPayments !== undefined ? { requireSignedPayments } : {}),
   };
 }

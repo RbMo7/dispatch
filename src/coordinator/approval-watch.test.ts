@@ -919,6 +919,7 @@ describe('the execute transaction in the existing machinery', () => {
     expect(s.handler.sign).toHaveBeenLastCalledWith(
       { callIndex: 0, unsignedTransaction: 'replacement' },
       'proposer-key',
+      undefined,
     );
     expect((await s.store.listTransactions(d.id)).map((t) => t.status).sort()).toEqual([
       'PENDING',

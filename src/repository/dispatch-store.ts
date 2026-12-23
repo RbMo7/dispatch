@@ -101,6 +101,8 @@ export type NewDispatchInput<C extends Chain = Chain> = {
   retryPolicy: boolean;
   /** #11: omitted (or null) for the default one-transaction-per-item mode. */
   bulkCall?: BulkCall | null;
+  /** ADR-0070: omitted (or null) for a Dispatch submitted as `items`. */
+  signedPayments?: string | null;
   /** ADR-0058: non-empty stores the Dispatch `held`, with these matches, in the same write. */
   hold?: RuleMatch[];
   /** ADR-0060: the Sender that pays. Omitted (or null), the chain's default Sender takes it over before the claim. */
@@ -122,6 +124,8 @@ export type NewFailedCallInput = {
   callIndex: number;
   chain: Chain;
   error: DispatchError;
+  /** `ABANDONED` when the payment may have been made after all (ADR-0070). Defaults to `FAILED`. */
+  status?: 'FAILED' | 'ABANDONED';
 };
 
 export type NewRelayDispatchInput<C extends Chain = Chain> = {
@@ -192,6 +196,8 @@ export type SetupCheckRecord = CheckOutcome & { ranAt: Date };
  * tested against InMemoryDispatchStore instead of a real database.
  */
 export interface DispatchStore {
+  /** The Managed Dispatch created with this Idempotency Key, or null. */
+  findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null>;
   /** Idempotent create (ADR-0021): resubmitting an existing idempotencyKey returns the original Dispatch. */
   createDispatch<C extends Chain>(input: NewDispatchInput<C>): Promise<Dispatch<C>>;
   getDispatch(id: string): Promise<Dispatch | null>;
@@ -343,7 +349,7 @@ export interface DispatchStore {
   listAllowanceInFlight(sender: SenderRef): Promise<Transaction[]>;
   /** #20 review: re-stamps these Dispatches' claims as live — a heartbeat, so a slow batch is never mistaken for a crashed one. */
   touchClaims(dispatchIds: string[]): Promise<void>;
-  /** Persists a Call that failed before ever reaching a broadcast (validateCall/prepare/sign) — no hash/signedBytes exist yet, unlike createTransaction. */
+  /** Persists a Call that ended before ever reaching a broadcast (validateCall/prepare/sign) — no hash/signedBytes exist yet, unlike createTransaction. */
   recordCallFailure(input: NewFailedCallInput): Promise<Transaction>;
   /** Records a re-broadcast of a Transaction's exact signed bytes — a new Attempt of the same Transaction, with the send's `error` if the chain refused it (e.g. "already known"). Updates `lastBroadcastAt` either way: a refused send is still a send, for the stuck timer. */
   recordBroadcast(transactionId: string, hash: string, error?: DispatchError): Promise<void>;

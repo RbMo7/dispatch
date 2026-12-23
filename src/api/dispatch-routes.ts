@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync } from 'fastify';
 
-import type { ChainRegistry } from '../chain-registry/chain-registry.js';
+import type { ChainRegistry, RegisteredSender } from '../chain-registry/chain-registry.js';
 import type {
   BulkCallPlan,
   BulkCallRequest,
@@ -9,6 +9,7 @@ import type {
 import type { Call, DispatchItem, Payment } from '../domain/call.js';
 import type { Chain } from '../domain/chain.js';
 import type { DispatchError } from '../domain/errors.js';
+import { NATIVE_ASSETS } from '../domain/known-asset.js';
 import { err, ok, type Result } from '../domain/result.js';
 import type { DispatchStore } from '../repository/dispatch-store.js';
 import {
@@ -30,6 +31,7 @@ import {
   requireToken,
 } from './operator-auth.js';
 import { recordRejection } from './rejected-routes.js';
+import { readSignedPayments, signedPaymentsProblem, withAssetSymbol } from './signed-payments.js';
 import { isUuid } from './uuid.js';
 
 export type DispatchRouteDeps = {
@@ -41,6 +43,8 @@ export type DispatchRouteDeps = {
   assetDecimals: AssetDecimals;
   /** ADR-0063: the Known Assets that name decoded amounts, and the registered contracts that explain calls and events. */
   known: Known;
+  /** ADR-0070: the CAIP-2 id of the network a chain is on, when known, to refuse a signed payment list for another one. */
+  networkIdOf?: (chain: Chain) => string | undefined;
 };
 
 type RouteError = { status: number; body: Record<string, unknown> };
@@ -69,6 +73,8 @@ const postDispatchSchema = {
         },
       },
       signedTransaction: { type: 'string' },
+      /** ADR-0070: in place of `items`: the payments, signed by the caller's own system. */
+      signedPayments: { type: 'string', minLength: 1 },
       /** ADR-0060: the name of the Sender a Managed Dispatch pays from; omitted, its chain's default. */
       sender: { type: 'string', minLength: 1 },
       /** #11 (ADR-0038): opt into Bulk Call through this caller-named aggregator. */
@@ -92,6 +98,7 @@ type PostDispatchBody = {
   retryPolicy?: boolean;
   items?: Record<string, unknown>[];
   signedTransaction?: string;
+  signedPayments?: string;
   sender?: string;
   bulkCall?: BulkCallRequest;
 };
@@ -147,10 +154,49 @@ async function translateItem(
   );
 }
 
+/** ADR-0070: whose signature a payment list for `sender` needs, by what the worker last read from the Signer; undefined when it needs none, or none was read. */
+async function listKeysOf(
+  store: DispatchStore,
+  { chain, address, handler }: RegisteredSender,
+): Promise<string[] | undefined> {
+  const signingAddress = handler.approval?.proposerAddress ?? address;
+  const key = signingAddress === null ? null : await store.getSignerKey(chain, signingAddress);
+  return key && 'pins' in key.read ? key.read.pins.requireSignedPayments : undefined;
+}
+
 export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (app, deps) => {
   const { store, chainRegistry, tokens, defaultRetryPolicy, assetDecimals, known } = deps;
   const auth = requireToken(tokens);
   const nameOf = (chain: Chain, address: string) => chainRegistry.nameOf(chain, address);
+
+  /** ADR-0070: a signed payment list as the `payment` items it stands for, in its own order. */
+  const readItems = (
+    jws: string,
+    keys: string[] | undefined,
+    request: Parameters<typeof signedPaymentsProblem>[1],
+  ): Result<Record<string, unknown>[], DispatchError> => {
+    const invalid = (problem: string) =>
+      err({
+        code: 'INVALID_SIGNED_PAYMENTS' as const,
+        message: `signedPayments cannot be used: ${problem}`,
+      });
+    const list = readSignedPayments(jws, keys);
+    if (!list.ok) return invalid(list.error);
+    const problem = signedPaymentsProblem(list.value, request);
+    if (problem !== undefined) return invalid(problem);
+    const items: Record<string, unknown>[] = [];
+    for (const [index, listed] of list.value.payments.entries()) {
+      const payment = withAssetSymbol(request.chain, listed, known.assetAt);
+      if (!payment) {
+        return err({
+          code: 'UNKNOWN_ASSET',
+          message: `signedPayments: payments[${index}].asset "${listed.asset}" is not ${NATIVE_ASSETS[request.chain].symbol} or the address of an enabled asset`,
+        });
+      }
+      items.push({ type: 'payment', ...payment });
+    }
+    return ok(items);
+  };
   const approverLabelOf: ApproverLabelOf = (chain, sender, approver) =>
     chainRegistry.approverLabel(chain, sender, approver);
 
@@ -172,16 +218,22 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
 
       if ((mode ?? 'managed') === 'relay') {
         const handler = registryResult.value;
-        const { signedTransaction, items, retryPolicy, bulkCall, sender } = request.body;
+        const { signedTransaction, items, retryPolicy, bulkCall, signedPayments, sender } =
+          request.body;
         if (typeof signedTransaction !== 'string' || signedTransaction.length === 0) {
           return reply
             .code(400)
             .send({ error: 'a relay dispatch requires a string signedTransaction' });
         }
-        if (items !== undefined || retryPolicy !== undefined || bulkCall !== undefined) {
+        if (
+          items !== undefined ||
+          retryPolicy !== undefined ||
+          bulkCall !== undefined ||
+          signedPayments !== undefined
+        ) {
           return reply.code(400).send({
             error:
-              'a relay dispatch accepts only chain and signedTransaction — no items, no retryPolicy, no bulkCall',
+              'a relay dispatch accepts only chain and signedTransaction — no items, no retryPolicy, no bulkCall, no signedPayments',
           });
         }
         if (sender !== undefined) {
@@ -208,8 +260,14 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
         return reply.code(202).send({ dispatchId: relayDispatch.id, status: relayDispatch.status });
       }
 
-      const { items, retryPolicy, bulkCall } = request.body;
-      if (!Array.isArray(items) || items.length === 0) {
+      const { retryPolicy, bulkCall, signedPayments } = request.body;
+      let items = request.body.items ?? [];
+      if (signedPayments !== undefined && (request.body.items || bulkCall)) {
+        return reply.code(400).send({
+          error: 'signedPayments takes the place of items, and has no Bulk Call mode',
+        });
+      }
+      if (signedPayments === undefined && items.length === 0) {
         return reply.code(400).send({ error: 'items must be a non-empty array' });
       }
 
@@ -217,6 +275,33 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
       const sender = chainRegistry.resolveSender(chain, request.body.sender);
       if (!sender.ok) return reply.code(400).send(sender.error satisfies DispatchError);
       const { handler } = sender.value;
+
+      const listKeys = await listKeysOf(store, sender.value);
+      if (signedPayments !== undefined) {
+        const listed = readItems(signedPayments, listKeys, {
+          chain,
+          idempotencyKey,
+          network: deps.networkIdOf?.(chain),
+          sender: sender.value.address,
+          now: new Date(),
+        });
+        if (!listed.ok) {
+          // A repeat of an accepted request still gets its Dispatch: told only
+          // "expired", a caller could sign the same payments again.
+          const existing = await store.findDispatchByIdempotencyKey(idempotencyKey);
+          if (existing?.signedPayments === signedPayments) {
+            return reply.code(202).send({ dispatchId: existing.id, status: existing.status });
+          }
+          return reply.code(400).send(listed.error satisfies DispatchError);
+        }
+        items = listed.value;
+      } else if (listKeys && !handler.approval) {
+        // A Multisig Sender's unsigned Dispatch goes to its Approvers instead.
+        return reply.code(400).send({
+          code: 'SIGNED_PAYMENTS_REQUIRED',
+          message: `the Sender "${sender.value.name}" pays only from a signed payment list: send signedPayments instead of items`,
+        } satisfies DispatchError);
+      }
 
       const translated: DispatchItem[] = [];
       for (let i = 0; i < items.length; i++) {
@@ -277,6 +362,7 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
         items: translated,
         retryPolicy: retryPolicy ?? defaultRetryPolicy,
         bulkCall: bulkCallPlan?.bulkCall ?? null,
+        signedPayments: signedPayments ?? null,
         senderAddress: sender.value.address,
         hold: await findHoldMatches(
           store,

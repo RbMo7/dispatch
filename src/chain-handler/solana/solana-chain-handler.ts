@@ -29,7 +29,7 @@ import type { DispatchError } from '../../domain/errors.js';
 import type { KnownAsset } from '../../domain/known-asset.js';
 import { err, ok, type Result } from '../../domain/result.js';
 import { logger as defaultLogger } from '../../logger.js';
-import { SignerClient } from '../../signer/client.js';
+import { SignerClient, type PaymentListUse } from '../../signer/client.js';
 import type {
   ApprovalCapability,
   Balance,
@@ -600,6 +600,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
   async sign(
     prepared: PreparedTransaction,
     senderAddress: string,
+    paymentLists?: readonly PaymentListUse[],
   ): Promise<Result<SignedTransaction, DispatchError>> {
     const encoded = decodeUnsignedTransaction(prepared.unsignedTransaction);
     if (encoded.feePayer !== senderAddress) {
@@ -615,6 +616,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
     const promise = this.signInstructions(
       new PublicKey(senderAddress),
       encoded.instructions.map(decodeInstruction),
+      paymentLists,
     );
     this.signByChunk.set(encoded.chunkNonce, promise);
 
@@ -627,6 +629,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
   private async signInstructions(
     feePayer: PublicKey,
     instructions: TransactionInstruction[],
+    paymentLists: readonly PaymentListUse[] | undefined,
   ): Promise<Result<SignedTransaction, DispatchError>> {
     const senderAddress = feePayer.toBase58();
     const log = this.logger.child({ senderAddress });
@@ -675,6 +678,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       curve: 'ed25519',
       address: senderAddress,
       unsignedTransaction: message.toString('base64'),
+      ...(paymentLists ? { paymentLists } : {}),
     });
     if (!signResult.ok) {
       log.warn({ error: signResult.error }, 'signer request failed');

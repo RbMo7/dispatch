@@ -116,6 +116,7 @@ function toDispatch(row: DispatchRow): Dispatch {
     status: row.status as DispatchStatus,
     retryPolicy: row.retryPolicy,
     bulkCall: row.bulkCall ?? null,
+    signedPayments: row.signedPayments,
     createdAt: row.createdAt,
     claimedAt: row.claimedAt,
     firstClaimedAt: row.firstClaimedAt,
@@ -329,6 +330,13 @@ async function withVersionsOne(
 export class PostgresDispatchStore implements DispatchStore {
   constructor(private readonly db: Database) {}
 
+  async findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null> {
+    const row = await this.db.query.dispatches.findFirst({
+      where: eq(dispatches.idempotencyKey, idempotencyKey),
+    });
+    return row ? toDispatch(row) : null;
+  }
+
   async createDispatch<C extends Chain>(input: NewDispatchInput<C>): Promise<Dispatch<C>> {
     const hold = input.hold ?? [];
     const inserted = await this.db.transaction(async (tx) => {
@@ -340,6 +348,7 @@ export class PostgresDispatchStore implements DispatchStore {
           items: input.items,
           retryPolicy: input.retryPolicy,
           bulkCall: input.bulkCall ?? null,
+          signedPayments: input.signedPayments ?? null,
           senderAddress: input.senderAddress ?? null,
           status: hold.length > 0 ? 'held' : 'queued',
         })
@@ -1262,9 +1271,9 @@ export class PostgresDispatchStore implements DispatchStore {
         dispatchId: input.dispatchId,
         callIndex: input.callIndex,
         chain: input.chain,
-        status: 'FAILED',
+        status: input.status ?? 'FAILED',
         error: input.error,
-        failedAt: new Date(),
+        ...(input.status === 'ABANDONED' ? { abandonedAt: new Date() } : { failedAt: new Date() }),
       })
       .returning();
 

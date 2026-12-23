@@ -28,7 +28,7 @@ import type { DispatchError } from '../../domain/errors.js';
 import { err, ok, type Result } from '../../domain/result.js';
 import { logger as defaultLogger } from '../../logger.js';
 import type { NonceHistoryStore } from '../../repository/nonce-history-store.js';
-import { SignerClient } from '../../signer/client.js';
+import { SignerClient, type PaymentListUse } from '../../signer/client.js';
 import type {
   ApprovalCapability,
   Balance,
@@ -421,6 +421,7 @@ export class BaseChainHandler implements ChainHandler<'base'> {
   async sign(
     prepared: PreparedTransaction,
     senderAddress: string,
+    paymentLists?: readonly PaymentListUse[],
   ): Promise<Result<SignedTransaction, DispatchError>> {
     let encoded: EncodedEvmTransaction;
     try {
@@ -473,6 +474,7 @@ export class BaseChainHandler implements ChainHandler<'base'> {
       curve: 'secp256k1',
       address: senderAddress,
       unsignedTransaction: Buffer.from(unsignedSerialized.slice(2), 'hex').toString('base64'),
+      ...(paymentLists ? { paymentLists } : {}),
     });
     if (!signResult.ok) {
       this.logger.warn({ error: signResult.error }, 'signer request failed');

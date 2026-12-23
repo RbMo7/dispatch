@@ -8,6 +8,20 @@ export function baseNetwork(chainId: number): Network {
   return { chainId };
 }
 
+/**
+ * CAIP-2, how a signed payment list names its network (ADR-0070), so a list
+ * for a testnet is never paid on mainnet. Undefined for a cluster not known by name.
+ */
+export function networkId(network: Network): string | undefined {
+  if (typeof network === 'object') return `eip155:${network.chainId}`;
+  if (network === 'base') return 'eip155:8453';
+  if (network === 'base-sepolia') return 'eip155:84532';
+  const genesisHash = Object.keys(SOLANA_GENESIS_HASHES).find(
+    (hash) => SOLANA_GENESIS_HASHES[hash] === network,
+  );
+  return genesisHash && `solana:${genesisHash.slice(0, 32)}`;
+}
+
 const SOLANA_GENESIS_HASHES: Partial<Record<string, Network>> = {
   '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d': 'mainnet-beta',
   EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG: 'devnet',
