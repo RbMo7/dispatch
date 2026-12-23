@@ -107,7 +107,8 @@ async function handleSign(req: IncomingMessage, keyring: Keyring): Promise<Outco
     ...known,
   });
 
-  if (kind === 'safeTransaction') return handleSafeTransaction(body as Record<string, unknown>, keyring);
+  if (kind === 'safeTransaction')
+    return handleSafeTransaction(body as Record<string, unknown>, keyring);
   if (kind !== undefined) return reject(400, `unsupported kind: ${JSON.stringify(kind)}`);
 
   if (!isCurve(curve)) return reject(400, `unsupported curve: ${String(curve)}`);
@@ -168,7 +169,11 @@ function handlePolicyRead(rawAddress: string, keyring: Keyring): Outcome {
   try {
     address = decodeURIComponent(rawAddress);
   } catch {
-    return { status: 400, body: { error: 'the address is not valid URL encoding' }, kind: 'policy-read' };
+    return {
+      status: 400,
+      body: { error: 'the address is not valid URL encoding' },
+      kind: 'policy-read',
+    };
   }
   const known = { kind: 'policy-read' as const, address };
   // An EVM and a Solana address can't be the same string, so the address alone names the key.
@@ -191,6 +196,10 @@ function handlePolicyRead(rawAddress: string, keyring: Keyring): Outcome {
       ...(policy?.chainIds ? { chainIds: [...policy.chainIds].sort((a, b) => a - b) } : {}),
       ...(policy?.allowedSafe ? { allowedSafe: policy.allowedSafe } : {}),
       ...(policy?.allowedMultisig ? { allowedMultisig: policy.allowedMultisig } : {}),
+      ...(policy?.allowSpendingLimit ? { allowSpendingLimit: true } : {}),
+      ...(policy?.allowedRecipients
+        ? { allowedRecipients: [...policy.allowedRecipients].sort() }
+        : {}),
     },
     ...known,
   };
@@ -302,25 +311,27 @@ export function createSignerServer({
   }
 
   return createServer((req, res) => {
-    void answer(req).then(({ status, body, address, chain, transactionId, kind, safe, safeNonce }) => {
-      // Audited before answering, so no signature leaves without its line.
-      // A policy refusal's own reason says more than its `error`.
-      const reason = body.reason ?? body.error;
-      const record: AuditRecord = {
-        time: new Date().toISOString(),
-        address,
-        chain,
-        transactionId,
-        kind,
-        safe,
-        safeNonce,
-        decision: decisionFor(status, kind),
-        status,
-        reason: typeof reason === 'string' ? reason : undefined,
-      };
-      audit(JSON.stringify(record));
-      res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(body));
-    });
+    void answer(req).then(
+      ({ status, body, address, chain, transactionId, kind, safe, safeNonce }) => {
+        // Audited before answering, so no signature leaves without its line.
+        // A policy refusal's own reason says more than its `error`.
+        const reason = body.reason ?? body.error;
+        const record: AuditRecord = {
+          time: new Date().toISOString(),
+          address,
+          chain,
+          transactionId,
+          kind,
+          safe,
+          safeNonce,
+          decision: decisionFor(status, kind),
+          status,
+          reason: typeof reason === 'string' ? reason : undefined,
+        };
+        audit(JSON.stringify(record));
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      },
+    );
   });
 }

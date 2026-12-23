@@ -18,7 +18,7 @@ import { createKeyfileBackend } from './backends/keyfile.js';
 import { lookupKey, parseSignerConfig } from './config.js';
 import { evaluatePolicy, parsePolicy, type Policy } from './policy.js';
 import { createSignerServer, type AuditRecord } from './server.js';
-import { SQUADS_PROGRAM } from './squads.js';
+import { SQUADS_PROGRAM } from './allowance.js';
 
 const program = new PublicKey(SQUADS_PROGRAM);
 const member = Keypair.generate().publicKey;

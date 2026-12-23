@@ -1,6 +1,11 @@
 import bs58 from 'bs58';
-import { isAddress, parseTransaction, toHex } from 'viem';
+import { isAddress, parseTransaction, toHex, type Hex } from 'viem';
 
+import {
+  ALLOWANCE_MODULES,
+  decodeAllowanceTransfer,
+  EXECUTE_ALLOWANCE_TRANSFER,
+} from './allowance.js';
 import type { Curve } from './backends/key-backend.js';
 import { decodeTransaction, type TransactionEffects } from './effects.js';
 import {
@@ -27,6 +32,14 @@ export type Policy = {
   allowedMultiSend?: ReadonlySet<string>;
   /** Solana: the one Squads multisig this key may propose, execute and close for (ADR-0049); every other transaction is refused. */
   allowedMultisig?: string;
+  /**
+   * ADR-0069, with `allowedSafe` or `allowedMultisig`: this key may also pay
+   * from the spending limit the Approvers gave it. Off unless it is `true`:
+   * nobody votes on such a payment.
+   */
+  allowSpendingLimit?: true;
+  /** With `allowSpendingLimit`: the only recipients such a payment may name. The amount rules count these payments too. */
+  allowedRecipients?: ReadonlySet<string>;
 };
 
 /** MultiSendCallOnly per Safe version (spike #79): 1.4.1, then 1.3.0 eip155 and canonical. */
@@ -48,6 +61,8 @@ const POLICY_KEYS = [
   'allowedSafe',
   'allowedMultiSend',
   'allowedMultisig',
+  'allowSpendingLimit',
+  'allowedRecipients',
 ];
 
 /** EVM addresses lowercase, as the decoder reports them; a Solana address must be 32 bytes of base58. */
@@ -95,6 +110,8 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     allowedSafe,
     allowedMultiSend,
     allowedMultisig,
+    allowSpendingLimit,
+    allowedRecipients,
   } = raw;
 
   if (chainIds !== undefined) {
@@ -205,6 +222,37 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     }
   }
 
+  if (allowSpendingLimit !== undefined) {
+    if (typeof allowSpendingLimit !== 'boolean') {
+      problems.push(
+        `policy.allowSpendingLimit must be true or false, got ${JSON.stringify(allowSpendingLimit)}`,
+      );
+    } else if (allowSpendingLimit) {
+      if (allowedSafe === undefined && allowedMultisig === undefined) {
+        problems.push(
+          'policy.allowSpendingLimit applies only with policy.allowedSafe or policy.allowedMultisig',
+        );
+      }
+      policy.allowSpendingLimit = true;
+    }
+  }
+
+  if (allowedRecipients !== undefined) {
+    if (allowSpendingLimit !== true) {
+      problems.push('policy.allowedRecipients applies only with policy.allowSpendingLimit');
+    } else if (!Array.isArray(allowedRecipients) || allowedRecipients.length === 0) {
+      problems.push('policy.allowedRecipients must be a non-empty array of addresses');
+    } else {
+      const normalized = allowedRecipients.map((value) => normalizeAddress(curve, value));
+      allowedRecipients.forEach((value, index) => {
+        if (normalized[index] === undefined) {
+          problems.push(`policy.allowedRecipients has a bad address ${JSON.stringify(value)}`);
+        }
+      });
+      policy.allowedRecipients = new Set(normalized.filter((v) => v !== undefined));
+    }
+  }
+
   return problems.length > 0 ? problems : policy;
 }
 
@@ -262,15 +310,20 @@ export function evaluatePolicy(
   policy: Policy,
   curve: Curve,
   unsigned: Uint8Array,
-  /** The address being signed for; `allowedMultisig` needs it to check the fee payer. */
+  /** The address being signed for: `allowedMultisig` checks the fee payer against it, and a spending limit whose it is. */
   signer?: string,
 ): PolicyDecision {
   if (policy.allowedMultisig !== undefined) {
-    const decision = checkMultisigMessage(policy.allowedMultisig, signer, unsigned);
+    const { allowedMultisig, allowSpendingLimit, allowedRecipients } = policy;
+    const decision = checkMultisigMessage(
+      { allowedMultisig, allowSpendingLimit, allowedRecipients },
+      signer,
+      unsigned,
+    );
     if (!decision.ok) return decision;
   }
   if (policy.allowedSafe !== undefined) {
-    const decision = checkSafeExecution(policy, unsigned);
+    const decision = checkSafeExecution(policy, unsigned, signer);
     if (!decision.ok) return decision;
   }
   const effects = decodeTransaction(curve, unsigned);
@@ -305,8 +358,48 @@ function checkSafeCall(policy: Policy, call: SafeCall): PolicyDecision {
   return { ok: true };
 }
 
-/** An EIP-1559 `execTransaction` to the pinned Safe, on an allowed chain, with checked fields. Never reads the nested payments (ADR-0049). */
-function checkSafeExecution(policy: Policy, unsigned: Uint8Array): PolicyDecision {
+/** ADR-0069: this key's own allowance on the pinned Safe, with no payment to whoever sends it. */
+function checkAllowanceTransfer(
+  policy: Policy,
+  signer: string | undefined,
+  value: bigint,
+  data: Hex,
+): PolicyDecision {
+  const refuse = (reason: string): PolicyDecision => ({ ok: false, reason });
+  if (data.slice(0, 10).toLowerCase() !== EXECUTE_ALLOWANCE_TRANSFER) {
+    return refuse(
+      `call ${data === '0x' ? '(none)' : data.slice(0, 10)} is not executeAllowanceTransfer`,
+    );
+  }
+  const transfer = decodeAllowanceTransfer(data);
+  if (typeof transfer === 'string') return refuse(`undecodable transaction: ${transfer}`);
+  if (transfer.safe !== policy.allowedSafe) {
+    return refuse(`the allowance is of the Safe ${transfer.safe}, not the allowedSafe`);
+  }
+  if (signer === undefined || transfer.delegate !== signer.toLowerCase()) {
+    return refuse(`the allowance is of ${transfer.delegate}, not of this key`);
+  }
+  // With an empty signature the module itself requires the delegate to be the sender.
+  if (transfer.signature !== '0x') return refuse('the allowance transfer carries a signature');
+  if (transfer.payment !== 0n) return refuse("the allowance transfer's payment is not zero");
+  if (value !== 0n) return refuse('the allowance transfer sends ETH from this key');
+  if (policy.allowedRecipients && !policy.allowedRecipients.has(transfer.recipient)) {
+    return refuse(`recipient ${transfer.recipient} is not in allowedRecipients`);
+  }
+  return { ok: true };
+}
+
+/**
+ * An EIP-1559 `execTransaction` to the pinned Safe, on an allowed chain, with
+ * checked fields. Never reads the nested payments (ADR-0049). With
+ * `allowSpendingLimit`, a payment from this key's allowance is the one other
+ * thing it may be (ADR-0069).
+ */
+function checkSafeExecution(
+  policy: Policy,
+  unsigned: Uint8Array,
+  signer: string | undefined,
+): PolicyDecision {
   const refuse = (reason: string): PolicyDecision => ({ ok: false, reason });
   let tx: ReturnType<typeof parseTransaction>;
   try {
@@ -323,6 +416,9 @@ function checkSafeExecution(policy: Policy, unsigned: Uint8Array): PolicyDecisio
   }
   if (tx.chainId === undefined || !policy.chainIds?.has(tx.chainId)) {
     return refuse(`chain id ${String(tx.chainId)} is not in chainIds`);
+  }
+  if (policy.allowSpendingLimit && tx.to && ALLOWANCE_MODULES.has(tx.to.toLowerCase())) {
+    return checkAllowanceTransfer(policy, signer, tx.value ?? 0n, tx.data ?? '0x');
   }
   if (tx.to?.toLowerCase() !== policy.allowedSafe) {
     return refuse(`destination ${String(tx.to?.toLowerCase())} is not the allowedSafe`);

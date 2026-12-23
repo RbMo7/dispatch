@@ -13,6 +13,15 @@ import {
   type Hex,
 } from 'viem';
 
+import {
+  ALLOWANCE_MODULES,
+  decodeAllowanceTransfer,
+  decodeSpendingLimitUse,
+  EXECUTE_ALLOWANCE_TRANSFER,
+  SPENDING_LIMIT_USE,
+  SQUADS_PROGRAM,
+  type AllowancePayment,
+} from './allowance.js';
 import type { Curve } from './backends/key-backend.js';
 
 /**
@@ -100,6 +109,13 @@ function add(tokens: Map<string, bigint>, token: string, amount: bigint): void {
   tokens.set(token, (tokens.get(token) ?? 0n) + amount);
 }
 
+/** ADR-0069: a payment from a spending limit counts like one the key made itself. Returns the native part. */
+function allowancePayment(effects: TransactionEffects, payment: AllowancePayment): bigint {
+  if (payment.token === undefined) return payment.amount;
+  add(effects.tokens, payment.token, payment.amount);
+  return 0n;
+}
+
 /**
  * Records one EVM call and returns the native value it moves: its own, or
  * what an aggregate3Value forwards if that is more. Multicall3 requires the
@@ -137,6 +153,12 @@ function evmCall(effects: TransactionEffects, target: Hex, value: bigint, data: 
     }
     add(effects.tokens, to, amount);
     return value;
+  }
+
+  if (selector === EXECUTE_ALLOWANCE_TRANSFER && ALLOWANCE_MODULES.has(to)) {
+    const transfer = decodeAllowanceTransfer(data);
+    if (typeof transfer === 'string') throw new UndecodableError(transfer);
+    return value + allowancePayment(effects, transfer);
   }
 
   effects.uncountedTokenMoves.push({
@@ -237,6 +259,17 @@ export function decodeSolanaMessage(unsigned: Uint8Array): TransactionEffects | 
       const data = Buffer.from(instruction.data);
       if (!DEFAULT_SOLANA_PROGRAMS.has(program)) {
         effects.destinations.push(program);
+        if (
+          program === SQUADS_PROGRAM &&
+          data.subarray(0, 8).toString('hex') === SPENDING_LIMIT_USE
+        ) {
+          const use = decodeSpendingLimitUse(
+            data,
+            instruction.accountKeyIndexes.map((index) => staticKey(index)?.toBase58()),
+          );
+          if (typeof use === 'string') throw new UndecodableError(use);
+          effects.native += allowancePayment(effects, use);
+        }
       } else if (program === SOLANA_PROGRAMS.system) {
         effects.native += systemLamports(data);
       } else if (program === SOLANA_PROGRAMS.token || program === SOLANA_PROGRAMS.token2022) {
