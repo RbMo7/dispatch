@@ -29,6 +29,7 @@ function liveApproval() {
       approvalDeadlineMs: 1,
       approvalRewatchWindowMs: 1,
       bundleLimit: 50,
+      allowance: false,
     },
     chainId: BASE_SEPOLIA_CHAIN_ID,
     client: createPublicClient({ transport: http(BASE_SEPOLIA_RPC_URL) }),

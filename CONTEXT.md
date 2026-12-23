@@ -59,8 +59,12 @@ One multisig transaction the engine proposes for Approvers to decide on, holding
 _Avoid_: Bundle (a Proposal is the multisig's unit; a bundle is how Calls are grouped into one), Request
 
 **Multisig Sender**:
-A Sender whose address is a multisig wallet, so its Managed Dispatch transactions are only executed once enough Approvers have approved. The engine proposes them and executes them after approval, but never approves. A multisig cannot sign for itself, so the engine acts through its own key, which pays fees and owns the nonce, and which is never an Approver. Opt-in per Sender; a Treasury and a Multisig Sender are independent choices, and either, both or neither may apply to a deployment.
+A Sender whose address is a multisig wallet, so its Managed Dispatch transactions are only executed once enough Approvers have approved. The engine proposes them and executes them after approval, but never approves. A multisig cannot sign for itself, so the engine acts through its own key, which pays fees and owns the nonce, and which is never an Approver. Opt-in per Sender; a Treasury and a Multisig Sender are independent choices, and either, both or neither may apply to a deployment. With an Allowance turned on, a Dispatch that fits it is paid without a Proposal.
 _Avoid_: Approval Sender, Multisig Wallet (ambiguous with a Treasury)
+
+**Allowance**:
+What a Multisig Sender's Approvers let the engine's own key pay without a vote: one or more limits, each an amount of one asset per period, created in the multisig and enforced by the chain. The engine reads it and never sets it. A Dispatch is paid from the Allowance whole, or becomes Proposals whole. Off unless turned on in the engine's settings and in the Signer's policy (ADR-0069).
+_Avoid_: Spending Limit (one limit on the chain, of which an Allowance may have several), Budget, Quota
 
 **Transaction**:
 One broadcastable, chain-native unit with its own hash/signature. Always written down, hash included, *before* it is sent (ADR-0041), so a crash or an ambiguous send can never lose track of one that may land. Its status is `PENDING`, `CONFIRMED`, `FAILED` or `ABANDONED`, or, for a Multisig Sender's Call, `UNPROPOSED` (claimed, in no Proposal yet) or `AWAITING_APPROVAL` (inside a Proposal), which hold no hash until the Proposal is executed (ADR-0054). A fee-bumped Call also has `REPLACED` versions (superseded, still watched) and `DROPPED` ones (another version settled the Call, or the version provably can never land: a Solana Call resubmitted after its blockhash expired, ADR-0042, or a Base Call sent again after another sender took its nonce, ADR-0064). Those two are never a Call's reported status.

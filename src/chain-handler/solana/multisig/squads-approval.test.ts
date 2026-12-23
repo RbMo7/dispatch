@@ -352,7 +352,7 @@ describe('SquadsApproval.buildProposal', () => {
     // The Signer would accept it.
     expect(
       checkMultisigMessage(
-        MULTISIG.toBase58(),
+        { allowedMultisig: MULTISIG.toBase58() },
         MEMBER.publicKey.toBase58(),
         tx.message.serialize(),
       ),

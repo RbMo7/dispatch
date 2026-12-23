@@ -3,6 +3,7 @@ import { PublicKey } from '@solana/web3.js';
 import {
   DEFAULT_APPROVAL_DEADLINE_MS,
   DEFAULT_APPROVAL_REWATCH_WINDOW_MS,
+  parseAllowanceSwitch,
 } from '../../base/safe/safe-config.js';
 
 export { DEFAULT_APPROVAL_DEADLINE_MS, DEFAULT_APPROVAL_REWATCH_WINDOW_MS };
@@ -38,6 +39,10 @@ export type SolanaMultisigConfig = {
   approvalDeadlineMs: number;
   /** ADR-0053: how long an abandoned proposal is still watched for a late execution. */
   approvalRewatchWindowMs: number;
+  /** ADR-0069: pay from a spending limit the member key was given, when a Dispatch fits it. */
+  allowance: boolean;
+  /** The spending limits to use, by address. Empty: every one the member key has, looked up on chain. */
+  spendingLimits: string[];
 };
 
 /** The unparsed `SOLANA_*` settings, exactly as config.ts reads them. */
@@ -48,6 +53,10 @@ export type RawSolanaMultisigSettings = {
   memberAddress: string;
   approvalDeadlineMs: string;
   approvalRewatchWindowMs: string;
+  /** Optional: unset or empty means off. */
+  allowance?: string;
+  /** Optional: comma-separated addresses, for an RPC that does not serve `getProgramAccounts`. */
+  spendingLimits?: string;
 };
 
 /**
@@ -68,6 +77,8 @@ export function resolveSolanaMultisigConfig(
       [
         ['SOLANA_MULTISIG_ADDRESS', raw.multisigAddress],
         ['SOLANA_MULTISIG_MEMBER_ADDRESS', raw.memberAddress],
+        ['SOLANA_MULTISIG_ALLOWANCE', raw.allowance === 'false' ? '' : (raw.allowance ?? '')],
+        ['SOLANA_MULTISIG_SPENDING_LIMITS', raw.spendingLimits ?? ''],
       ] as const
     )
       .filter(([, value]) => value.trim() !== '')
@@ -134,6 +145,24 @@ export function resolveSolanaMultisigConfig(
     DEFAULT_APPROVAL_REWATCH_WINDOW_MS,
   );
 
+  const allowance = parseAllowanceSwitch('SOLANA_MULTISIG_ALLOWANCE', raw.allowance, problems);
+  const spendingLimits = (raw.spendingLimits ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter((value) => value !== '');
+  for (const value of spendingLimits) {
+    if (!parsePublicKey(value)) {
+      problems.push(
+        `SOLANA_MULTISIG_SPENDING_LIMITS has a value that is not a base58 Solana address: ${value}`,
+      );
+    }
+  }
+  if (spendingLimits.length > 0 && !allowance) {
+    problems.push(
+      'SOLANA_MULTISIG_SPENDING_LIMITS is set while the allowance is off: set SOLANA_MULTISIG_ALLOWANCE=true, or unset it',
+    );
+  }
+
   if (problems.length > 0 || !multisig || !member || !vault) {
     throw new Error(
       `invalid Solana multisig sender config:\n${problems.map((p) => `  - ${p}`).join('\n')}`,
@@ -146,6 +175,8 @@ export function resolveSolanaMultisigConfig(
     vaultAddress: vault.toBase58(),
     approvalDeadlineMs,
     approvalRewatchWindowMs,
+    allowance,
+    spendingLimits: [...new Set(spendingLimits)],
   };
 }
 

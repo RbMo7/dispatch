@@ -99,7 +99,7 @@ export function sameAddress(a: string, b: string): boolean {
   return a === b || (a.startsWith('0x') && a.toLowerCase() === b.toLowerCase());
 }
 
-/** The engine variables one chain's choice sets. An empty value clears what another Sender shape left behind. */
+/** The engine variables one chain's choice sets. An empty value clears what another Sender shape left behind; the allowance is turned on by hand, never here (ADR-0069). */
 export function chainEnv(choice: ChainChoice, key: HeldKey): Record<string, string> {
   const { sender } = choice;
   if (choice.chain === 'solana') {
@@ -110,6 +110,8 @@ export function chainEnv(choice: ChainChoice, key: HeldKey): Record<string, stri
       SOLANA_SENDER_ADDRESS: squads ? '' : key.address,
       SOLANA_MULTISIG_ADDRESS: squads ? sender.multisig : '',
       SOLANA_MULTISIG_MEMBER_ADDRESS: squads ? key.address : '',
+      SOLANA_MULTISIG_ALLOWANCE: '',
+      SOLANA_MULTISIG_SPENDING_LIMITS: '',
     };
   }
   const safe = sender.kind === 'safe';
@@ -120,6 +122,7 @@ export function chainEnv(choice: ChainChoice, key: HeldKey): Record<string, stri
     BASE_SENDER_ADDRESS: safe ? '' : key.address,
     BASE_SAFE_ADDRESS: safe ? sender.safe : '',
     BASE_SAFE_EXECUTOR_ADDRESS: safe ? key.address : '',
+    BASE_SAFE_ALLOWANCE: '',
   };
 }
 
@@ -132,12 +135,15 @@ export function clearedSenderVariables(chain: Chain): Record<string, string> {
           'SOLANA_SENDER_ADDRESS',
           'SOLANA_MULTISIG_ADDRESS',
           'SOLANA_MULTISIG_MEMBER_ADDRESS',
+          'SOLANA_MULTISIG_ALLOWANCE',
+          'SOLANA_MULTISIG_SPENDING_LIMITS',
         ]
       : [
           'BASE_SENDER_MODE',
           'BASE_SENDER_ADDRESS',
           'BASE_SAFE_ADDRESS',
           'BASE_SAFE_EXECUTOR_ADDRESS',
+          'BASE_SAFE_ALLOWANCE',
         ];
   return Object.fromEntries(names.map((name) => [name, '']));
 }
@@ -167,7 +173,15 @@ export type SignerEntry = {
   policy?: Record<string, unknown>;
 };
 
-const PINS = ['chainIds', 'allowedSafe', 'allowedMultiSend', 'allowedMultisig'] as const;
+const PINS = [
+  'chainIds',
+  'allowedSafe',
+  'allowedMultiSend',
+  'allowedMultisig',
+  // ADR-0069: about one multisig's spending limit, so init drops them with the engine's own switch.
+  'allowSpendingLimit',
+  'allowedRecipients',
+] as const;
 
 /** The pins a key needs: the chain id on Base, and its multisig or Safe for a Multisig Sender (ADR-0055). */
 function pins(choice: ChainChoice): Record<string, unknown> {

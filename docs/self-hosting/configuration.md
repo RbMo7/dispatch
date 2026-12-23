@@ -62,10 +62,10 @@ Each Sender takes the fields of its `mode`, and any other field is a startup err
 | `mode` | Chain | Required | Optional |
 | --- | --- | --- | --- |
 | `single`, or left out | both | `address`: the Sender, whose key the Signer holds | none |
-| `squads` | `solana` | `multisig`: the Squads multisig account, not its vault. `memberKey`: the engine's own key, which proposes and executes. | `approvalDeadlineMs`, `approvalRewatchWindowMs`, `approvers` |
-| `safe` | `base` | `safe`: the Safe. `executor`: the engine's own key, a registered delegate and never an owner. | `txServiceUrl`, `apiKey`, `approvalDeadlineMs`, `approvalRewatchWindowMs`, `bundleLimit`, `approvers` |
+| `squads` | `solana` | `multisig`: the Squads multisig account, not its vault. `memberKey`: the engine's own key, which proposes and executes. | `approvalDeadlineMs`, `approvalRewatchWindowMs`, `allowance`, `spendingLimits`, `approvers` |
+| `safe` | `base` | `safe`: the Safe. `executor`: the engine's own key, a registered delegate and never an owner. | `txServiceUrl`, `apiKey`, `approvalDeadlineMs`, `approvalRewatchWindowMs`, `bundleLimit`, `allowance`, `approvers` |
 
-The optional fields mean what the matching variables mean in [Solana Multisig Sender](#solana-multisig-sender) and [Base Safe Sender](#base-safe-sender), with the same defaults. The durations and `bundleLimit` are positive whole numbers, not strings. A Safe Sender without `apiKey` uses `BASE_SAFE_API_KEY`. A Squads Sender pays from its multisig's vault (index 0), and a Safe Sender from its Safe.
+The optional fields mean what the matching variables mean in [Solana Multisig Sender](#solana-multisig-sender) and [Base Safe Sender](#base-safe-sender), with the same defaults. The durations and `bundleLimit` are positive whole numbers, not strings. `allowance` is `true` or `false`, and `spendingLimits` is a list of addresses. A Safe Sender without `apiKey` uses `BASE_SAFE_API_KEY`. A Squads Sender pays from its multisig's vault (index 0), and a Safe Sender from its Safe.
 
 `approvers` names the people who vote, so the console and the `approval` block show "Priya, finance" instead of an address. It maps an Approver's address (a Squads member, or a Safe owner) to a label of 1 to 40 characters. It changes nothing about who may approve: that is the multisig's own member or owner list, read from the chain. An Approver with no label is shown by address.
 
@@ -110,6 +110,8 @@ Read only when `SOLANA_SENDER_MODE=multisig`. [Set up a multisig Sender](./multi
 | `SOLANA_MULTISIG_MEMBER_ADDRESS` | none | The engine's member key: proposes, executes and pays fees and Proposal rent. Must be ed25519, differ from the multisig, and be held by the Signer. Required in multisig mode, and an error in single mode. | In multisig mode |
 | `SOLANA_APPROVAL_DEADLINE_MS` | `259200000` (72 hours) | How long a Proposal waits for approval, from its creation, before its Calls are `abandoned` with `APPROVAL_TIMEOUT`. A whole number above zero. | Make it longer than your Approvers' voting time plus any time lock |
 | `SOLANA_APPROVAL_REWATCH_WINDOW_MS` | `2592000000` (30 days) | How long, from the timeout, the engine keeps reading a timed-out Proposal for a late execution or rejection | Rarely |
+| `SOLANA_MULTISIG_ALLOWANCE` | `false` | `true` pays a Dispatch without a vote when all of it fits the spending limits the Approvers gave the member key. The key's Signer policy must also set `allowSpendingLimit`, or the worker refuses to start. | After you read [Pay within an allowance](./multisig.md#pay-within-an-allowance) |
+| `SOLANA_MULTISIG_SPENDING_LIMITS` | empty | The spending limits to use, as comma-separated account addresses. Empty looks them up with `getProgramAccounts`. An error while the allowance is off. | When your RPC does not serve `getProgramAccounts` |
 
 ## Base
 
@@ -141,6 +143,7 @@ Read only when `BASE_SENDER_MODE=safe`. [Set up a multisig Sender](./multisig.md
 | `BASE_APPROVAL_DEADLINE_MS` | `259200000` (72 hours) | How long a Proposal waits, from its creation | Make it longer than your owners' voting time |
 | `BASE_APPROVAL_REWATCH_WINDOW_MS` | `2592000000` (30 days) | How long, from the timeout, the engine keeps reading a timed-out Proposal | Rarely |
 | `BASE_SAFE_BUNDLE_LIMIT` | `50` | The most payments in one Proposal (one MultiSend). A whole number from 1 to 300. The verifier's `--bundle-size` must equal it. | To trade fewer Proposals against larger ones |
+| `BASE_SAFE_ALLOWANCE` | `false` | `true` pays a Dispatch without a vote when all of it fits the spending limits the owners gave the executor. The key's Signer policy must also set `allowSpendingLimit`, or the worker refuses to start. | After you read [Pay within an allowance](./multisig.md#pay-within-an-allowance) |
 
 ## Signer
 

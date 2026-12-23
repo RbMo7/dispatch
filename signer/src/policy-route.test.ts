@@ -16,6 +16,8 @@ const SEED_MARKER = 'seed-marker-never-in-a-response';
 const evm = privateKeyToAccount(toHex(randomBytes(32)));
 const plainEvm = privateKeyToAccount(toHex(randomBytes(32)));
 const solana = new PublicKey(randomBytes(32)).toBase58();
+const withAllowance = new PublicKey(randomBytes(32)).toBase58();
+const recipient = new PublicKey(randomBytes(32)).toBase58();
 const multisig = new PublicKey(randomBytes(32)).toBase58();
 const safe = privateKeyToAccount(toHex(randomBytes(32))).address;
 
@@ -49,6 +51,16 @@ const keyring: Keyring = new Map(
         backend: 'keyfile',
         keyRef: SEED_MARKER,
         policy: { allowedMultisig: multisig },
+      },
+      [withAllowance]: {
+        curve: 'ed25519',
+        backend: 'keyfile',
+        keyRef: SEED_MARKER,
+        policy: {
+          allowedMultisig: multisig,
+          allowSpendingLimit: true,
+          allowedRecipients: [recipient],
+        },
       },
     }).values(),
   ].map((entry) => [lookupKey(entry.curve, entry.address), { entry, backend }]),
@@ -107,6 +119,16 @@ describe('GET /keys/{address}/policy (ADR-0055)', () => {
       address: solana,
       curve: 'ed25519',
       allowedMultisig: multisig,
+    });
+  });
+
+  it('says when a key may pay from a spending limit, and to whom (ADR-0069)', async () => {
+    expect(await (await read(withAllowance)).json()).toEqual({
+      address: withAllowance,
+      curve: 'ed25519',
+      allowedMultisig: multisig,
+      allowSpendingLimit: true,
+      allowedRecipients: [recipient],
     });
   });
 

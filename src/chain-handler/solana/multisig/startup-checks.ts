@@ -1,4 +1,4 @@
-import type { PolicyRead } from '../../../signer/client.js';
+import type { PolicyRead, SignerPins } from '../../../signer/client.js';
 import {
   PERMISSION_EXECUTE,
   PERMISSION_INITIATE,
@@ -44,11 +44,12 @@ export class MultisigStartupError extends Error {
 /**
  * ADR-0049: fails loudly, before anything is sent, on a multisig the engine
  * cannot safely act for. Throws `MultisigStartupError` listing every failed
- * check; on success returns the warnings (data, so the caller logs them).
+ * check; on success returns the warnings (data, so the caller logs them) and,
+ * when the Signer was asked, what it pins the member's key to.
  */
 export async function runMultisigStartupChecks(
   deps: MultisigStartupDeps,
-): Promise<{ warnings: string[] }> {
+): Promise<{ warnings: string[]; signerPins?: SignerPins }> {
   const { config } = deps;
   const failures: MultisigStartupFailure[] = [];
   const warnings: string[] = [];
@@ -179,8 +180,15 @@ export async function runMultisigStartupChecks(
     );
   }
 
+  if (config.allowance && signer?.kind === 'pins' && !signer.pins.allowSpendingLimit) {
+    fail(
+      'signer allows the allowance',
+      `SOLANA_MULTISIG_ALLOWANCE is on, but the Signer's policy for ${config.memberAddress} does not set allowSpendingLimit, so it would refuse every allowance payment: set policy.allowSpendingLimit to true for this key in the Signer's config, or turn the allowance off (docs/self-hosting/multisig.md)`,
+    );
+  }
+
   if (failures.length > 0) throw new MultisigStartupError(failures);
-  return { warnings };
+  return { warnings, ...(signer?.kind === 'pins' ? { signerPins: signer.pins } : {}) };
 }
 
 function errorText(cause: unknown): string {

@@ -1,6 +1,8 @@
 import type { Logger } from 'pino';
 
 import type {
+  AllowanceCapability,
+  ApprovalCapability,
   Balance,
   BundleSlotStatus,
   ChainHandler,
@@ -18,6 +20,7 @@ import { logger as defaultLogger } from '../logger.js';
 import type { AssetAmount } from '../domain/proposal.js';
 import { senderKey, type SenderAddress, type SenderRef } from '../domain/sender.js';
 import type { CommittedHolder, DispatchStore } from '../repository/dispatch-store.js';
+import { AllowanceBook } from './allowance-book.js';
 import { ApprovalFlow, DEFAULT_APPROVAL_REWATCH_WINDOW_MS } from './approval-flow.js';
 import type { CoordinatorSender } from './coordinator-sender.js';
 import { decideTakenNonce, type VersionRead } from './taken-nonce.js';
@@ -78,6 +81,21 @@ function isTransientBroadcastFailure(error: DispatchError): boolean {
 
 /** A (Dispatch, callIndex) pointer to one Call — the Funding Check's own grouping unit, and issue 13's bundling grouping unit. */
 type CallRef = { dispatch: Dispatch; callIndex: number };
+
+/** ADR-0069: a Call to pay from the allowance, and the limit it was planned against. */
+type AllowanceRef = CallRef & { limitId: string };
+
+/** ADR-0069: the limit each of a Dispatch's Calls is paid from, by callIndex, for each Dispatch that skips approval. */
+type AllowanceRoutes = Map<string, string[]>;
+
+/**
+ * The key that signs, pays fees for and owns the nonce of everything `sender`
+ * sends: its own, or for a Multisig Sender the engine's key, since a vault or
+ * Safe never signs (ADR-0049, ADR-0051).
+ */
+function signingAddress(sender: CoordinatorSender): string {
+  return sender.handler.approval?.proposerAddress ?? sender.ref.address;
+}
 
 /** What one Dispatch needs from one payer in one asset (ADR-0068). */
 type FundingRequirement = {
@@ -296,18 +314,105 @@ export class Coordinator {
     sender: CoordinatorSender,
     dispatches: Dispatch[],
   ): Promise<void> {
-    const fundingFailed = await this.runFundingCheck(sender, dispatches);
+    const { failedKeys, routes } = await this.runFundingCheck(sender, dispatches);
 
     const items: CallRef[] = [];
+    const fromAllowance: AllowanceRef[] = [];
     for (const dispatch of dispatches) {
+      const limitIds = routes.get(dispatch.id);
       for (let callIndex = 0; callIndex < dispatch.items.length; callIndex++) {
-        if (!fundingFailed.has(callKey(dispatch.id, callIndex)))
-          items.push({ dispatch, callIndex });
+        if (failedKeys.has(callKey(dispatch.id, callIndex))) continue;
+        const limitId = limitIds?.[callIndex];
+        if (limitId === undefined) items.push({ dispatch, callIndex });
+        else fromAllowance.push({ dispatch, callIndex, limitId });
       }
     }
-    if (items.length === 0) return;
-    if (sender.handler.approval) await this.approvalFlow.admit(sender, items);
-    else await this.processSenderBatch(sender, items);
+    if (items.length > 0) {
+      // Before the allowance payments, which can take a while to confirm: this only writes rows down.
+      if (sender.handler.approval) await this.approvalFlow.admit(sender, items);
+      else await this.processSenderBatch(sender, items);
+    }
+    if (fromAllowance.length > 0) await this.payFromAllowance(sender, fromAllowance);
+  }
+
+  /**
+   * ADR-0069: what is left of `sender`'s allowance, or null when it has none
+   * turned on or its limits cannot be read. Null always means approval: an
+   * unreadable limit is never guessed at, and never fails a payment.
+   * `except` are Transactions about to be replaced, which must not count
+   * against their own replacement.
+   */
+  private async openAllowanceBook(
+    sender: CoordinatorSender,
+    except: ReadonlySet<string> = new Set(),
+  ): Promise<Result<AllowanceBook, DispatchError> | null> {
+    const allowance = sender.handler.approval?.allowance;
+    if (!allowance) return null;
+    const inFlight: Call[] = [];
+    for (const transaction of await this.store.listAllowanceInFlight(sender.ref)) {
+      if (except.has(transaction.id)) continue;
+      const dispatch = await this.store.getDispatch(transaction.dispatchId);
+      const call = dispatch?.items[transaction.callIndex]?.call;
+      if (call) inFlight.push(call);
+    }
+    return AllowanceBook.open(allowance, inFlight);
+  }
+
+  /**
+   * ADR-0069: pays Calls the allowance covers, as ordinary Transactions
+   * signed by the engine's key, with no Proposal. Each Dispatch is prepared on
+   * its own, so one the chain would refuse never holds up another. Until a
+   * Transaction is written down nothing has been sent, so whatever goes wrong
+   * before that point sends the Calls to approval instead of failing them.
+   */
+  private async payFromAllowance(sender: CoordinatorSender, refs: AllowanceRef[]): Promise<void> {
+    const { handler } = sender;
+    const { chain } = sender.ref;
+    const allowance = handler.approval?.allowance;
+    if (!allowance) throw new Error(`Sender ${sender.ref.address} has no allowance to pay from`);
+
+    const byDispatch = new Map<string, (AllowanceRef & { call: Call })[]>();
+    for (const ref of refs) {
+      const item = ref.dispatch.items[ref.callIndex];
+      if (!item) continue;
+      const validation = await handler.validateCall(item.call);
+      if (!validation.ok) {
+        this.logger.warn(
+          { dispatchId: ref.dispatch.id, callIndex: ref.callIndex, error: validation.error },
+          'call failed validateCall',
+        );
+        await this.store.recordCallFailure({
+          dispatchId: ref.dispatch.id,
+          callIndex: ref.callIndex,
+          chain,
+          error: validation.error,
+        });
+        continue;
+      }
+      const group = byDispatch.get(ref.dispatch.id) ?? [];
+      group.push({ ...ref, call: item.call });
+      byDispatch.set(ref.dispatch.id, group);
+    }
+
+    const chunks: { prepared: PreparedTransaction; members: CallRef[] }[] = [];
+    for (const [dispatchId, group] of byDispatch) {
+      await this.store.touchClaims([dispatchId]);
+      const prepared = await allowance.prepare(
+        group.map(({ call, limitId }) => ({ call, limitId })),
+      );
+      if (prepared.ok) {
+        chunks.push(...chunksOf(prepared.value, group, chain));
+        continue;
+      }
+      this.logger.warn(
+        { dispatchId, chain, sender: sender.ref.address, error: prepared.error },
+        'the allowance could not pay this Dispatch; nothing was sent, so it goes to approval',
+      );
+      await this.approvalFlow.admit(sender, group);
+    }
+    await inPool(chunks, handler.maxConcurrentSends, (chunk) =>
+      this.processChunk(sender, chunk.prepared, chunk.members),
+    );
   }
 
   /**
@@ -388,27 +493,7 @@ export class Coordinator {
       return;
     }
 
-    const chunks = new Map<
-      UnsignedTransaction,
-      { prepared: PreparedTransaction; members: CallRef[] }
-    >();
-    prepareResult.value.forEach((prepared, i) => {
-      const source = valid[i];
-      if (!source) {
-        throw new Error(
-          `prepare() returned a PreparedTransaction at index ${i} with no matching input Call for chain ${chain} — a ChainHandler must return exactly one PreparedTransaction per input Call, in order.`,
-        );
-      }
-      const chunk = chunks.get(prepared.unsignedTransaction);
-      if (chunk) chunk.members.push({ dispatch: source.dispatch, callIndex: source.callIndex });
-      else
-        chunks.set(prepared.unsignedTransaction, {
-          prepared,
-          members: [{ dispatch: source.dispatch, callIndex: source.callIndex }],
-        });
-    });
-
-    await inPool([...chunks.values()], handler.maxConcurrentSends, (chunk) =>
+    await inPool(chunksOf(prepareResult.value, valid, chain), handler.maxConcurrentSends, (chunk) =>
       this.processChunk(sender, chunk.prepared, chunk.members),
     );
   }
@@ -426,12 +511,26 @@ export class Coordinator {
     members: CallRef[],
   ): Promise<void> {
     const { handler } = sender;
-    const { chain, address: senderAddress } = sender.ref;
-    const log = this.logger.child({ chain, sender: senderAddress, bundleSize: members.length });
+    const { chain } = sender.ref;
+    const senderAddress = signingAddress(sender);
+    const log = this.logger.child({
+      chain,
+      sender: sender.ref.address,
+      bundleSize: members.length,
+    });
     // #20 review: a heartbeat — this claim is alive, however slow the batch.
     await this.store.touchClaims([...new Set(members.map(({ dispatch }) => dispatch.id))]);
 
     const signResult = await handler.sign(prepared, senderAddress);
+    if (!signResult.ok && handler.approval) {
+      // ADR-0069: an allowance payment the Signer would not sign was never sent, so people decide on it instead.
+      log.warn(
+        { stage: 'sign', error: signResult.error },
+        'an allowance payment was not signed; nothing was sent, so its calls go to approval',
+      );
+      await this.approvalFlow.admit(sender, members);
+      return;
+    }
     if (!signResult.ok) {
       log.warn({ stage: 'sign', error: signResult.error }, 'call(s) failed');
       for (const { dispatch, callIndex } of members) {
@@ -524,11 +623,16 @@ export class Coordinator {
    * unverifiable balance is exactly the "discover it one Call at a time"
    * outcome this check exists to prevent. Returns which (dispatchId,
    * callIndex) pairs were failed, so the caller skips them.
+   *
+   * ADR-0069: for a Multisig Sender with an allowance it also decides, in the
+   * same claim order, which Dispatches the allowance pays. The two belong
+   * together: the route changes what sending costs, and a Dispatch that fails
+   * here must not use up any of the allowance.
    */
   private async runFundingCheck(
     sender: CoordinatorSender,
     dispatches: Dispatch[],
-  ): Promise<Set<string>> {
+  ): Promise<{ failedKeys: Set<string>; routes: AllowanceRoutes }> {
     const { handler } = sender;
     const { chain, address: senderAddress } = sender.ref;
     const approval = handler.approval;
@@ -561,9 +665,26 @@ export class Coordinator {
     /** What the Dispatches admitted so far use, per requirement key. */
     const admitted = new Map<string, bigint>();
 
+    const routes: AllowanceRoutes = new Map();
+    const book = await this.openAllowanceBook(sender);
+    if (book && !book.ok) {
+      this.logger.warn(
+        { chain, sender: senderAddress, error: book.error },
+        'the allowance could not be read; this batch goes to approval',
+      );
+    }
+
     for (const dispatch of dispatches) {
       const refs = dispatch.items.map((_item, callIndex) => ({ dispatch, callIndex }));
-      const requirements = await this.fundingRequirements(sender, dispatch);
+      const calls = dispatch.items.map((item) => item.call);
+      const plan = book?.ok ? book.value.plan(calls) : null;
+      if (plan && !plan.fits) {
+        this.logger.info(
+          { chain, sender: senderAddress, dispatchId: dispatch.id, reason: plan.reason },
+          'dispatch does not fit the allowance; it goes to approval',
+        );
+      }
+      const requirements = await this.fundingRequirements(sender, dispatch, plan?.fits === true);
       if (!requirements.ok) {
         this.logger.warn(
           { chain, sender: senderAddress, dispatchId: dispatch.id, error: requirements.error },
@@ -641,9 +762,13 @@ export class Coordinator {
       for (const [key, { required }] of requirements.value) {
         admitted.set(key, (admitted.get(key) ?? 0n) + required);
       }
+      if (book?.ok && plan?.fits) {
+        book.value.take(calls, plan.limitIds);
+        routes.set(dispatch.id, plan.limitIds);
+      }
     }
 
-    return failedKeys;
+    return { failedKeys, routes };
   }
 
   /**
@@ -655,6 +780,8 @@ export class Coordinator {
   private async fundingRequirements(
     sender: CoordinatorSender,
     dispatch: Dispatch,
+    /** ADR-0069: the allowance pays it, so it costs a plain send, not a Proposal and its execution. */
+    fromAllowance: boolean,
   ): Promise<Result<Map<string, FundingRequirement>, DispatchError>> {
     const { handler } = sender;
     const approval = handler.approval;
@@ -676,7 +803,7 @@ export class Coordinator {
     if (approval || handler.networkCost) {
       const calls = dispatch.items.map((item) => item.call);
       const cost = approval
-        ? await approval.estimateApprovalCost(calls, sender.ref.address)
+        ? await estimateMultisigCost(approval, calls, sender.ref.address, fromAllowance)
         : await handler.networkCost?.(calls, sender.ref.address);
       if (cost && !cost.ok) return err(cost.error);
       if (cost) {
@@ -761,8 +888,7 @@ export class Coordinator {
       this.inFlight.add(dispatch.id);
       try {
         if (sender.handler.approval) {
-          // ADR-0054: a multisig Call is never signed as the Sender; it is noted and proposed.
-          await this.approvalFlow.admit(sender, unsent);
+          await this.resumeMultisigCalls(sender, unsent);
         } else {
           await this.processSenderBatch(sender, unsent);
         }
@@ -781,6 +907,25 @@ export class Coordinator {
         'reclaiming a stale relay dispatch claim',
       );
       await this.processRelayDispatch(relayDispatch);
+    }
+  }
+
+  /**
+   * ADR-0054, ADR-0069: a reclaimed Dispatch's unsent Calls, routed again from
+   * what the allowance has left now. The ones that crashed worker did send are
+   * written down, so they are neither here nor paid twice.
+   */
+  private async resumeMultisigCalls(sender: CoordinatorSender, unsent: CallRef[]): Promise<void> {
+    const book = await this.openAllowanceBook(sender);
+    const calls = unsent.map(({ dispatch, callIndex }) => dispatch.items[callIndex]!.call);
+    const plan = book?.ok ? book.value.plan(calls) : null;
+    if (plan?.fits) {
+      await this.payFromAllowance(
+        sender,
+        unsent.map((ref, i) => ({ ...ref, limitId: plan.limitIds[i]! })),
+      );
+    } else {
+      await this.approvalFlow.admit(sender, unsent);
     }
   }
 
@@ -1204,11 +1349,7 @@ export class Coordinator {
   ): Promise<'superseded' | 'handled' | 'failed'> {
     const { hash, signedBytes } = this.requireBroadcast(transaction);
     const { handler } = sender;
-    // ADR-0054: a Proposal's execute is signed by the proposer, never the multisig Sender.
-    const senderAddress =
-      transaction.proposalId && handler.approval
-        ? handler.approval.proposerAddress
-        : sender.ref.address;
+    const senderAddress = signingAddress(sender);
     const members = await this.pendingMembersOf(hash);
     const recordAttempts = async (feeBumpAttempts: number) => {
       for (const member of members) await this.store.setFeeBumpAttempts(member.id, feeBumpAttempts);
@@ -1311,33 +1452,27 @@ export class Coordinator {
     if (refs.length === 0 || !sender) return;
 
     const { handler } = sender;
-    const senderAddress = sender.ref.address;
-    const prepared = await handler.prepare(
-      refs.map((r) => r.call),
-      senderAddress,
-    );
+    const senderAddress = signingAddress(sender);
+    const calls = refs.map((r) => r.call);
+    const prepared = handler.approval
+      ? await this.prepareFromAllowance(sender, calls, new Set(members.map((m) => m.id)))
+      : await handler.prepare(calls, senderAddress);
+    if (!prepared.ok && handler.approval && prepared.error.code === 'RPC_UNAVAILABLE') {
+      // ADR-0069: the original can't land, so nothing is lost by asking the chain again next tick.
+      log.warn(
+        { error: prepared.error },
+        'allowance unreadable — still pending, retried next tick',
+      );
+      return;
+    }
     if (!prepared.ok) {
       log.warn({ error: prepared.error }, 'resubmission prepare failed — failed');
       for (const { member } of refs) await this.store.markFailed(member.id, prepared.error);
       return;
     }
 
-    const chunks = new Map<
-      UnsignedTransaction,
-      { prepared: PreparedTransaction; members: Transaction[] }
-    >();
-    prepared.value.forEach((p, i) => {
-      const member = refs[i]?.member;
-      if (!member)
-        throw new Error(
-          `prepare() returned more PreparedTransactions than Calls for chain ${chain}.`,
-        );
-      const chunk = chunks.get(p.unsignedTransaction);
-      if (chunk) chunk.members.push(member);
-      else chunks.set(p.unsignedTransaction, { prepared: p, members: [member] });
-    });
-
-    for (const chunk of chunks.values()) {
+    const expired = refs.map((r) => r.member);
+    for (const chunk of chunksOf(prepared.value, expired, chain)) {
       const signed = await handler.sign(chunk.prepared, senderAddress);
       if (!signed.ok && signed.error.code === 'SIGNER_REFUSED') {
         // ADR-0046: refused on purpose, so retrying cannot help, and the original can never land.
@@ -1379,6 +1514,29 @@ export class Coordinator {
           await this.store.markFailed(replacement.id, broadcast.error);
       }
     }
+  }
+
+  /**
+   * ADR-0069: allowance payments whose transaction expired, built again if the
+   * allowance still covers them. If it no longer does they fail: nothing was
+   * paid, so the caller may send them again and have them approved.
+   */
+  private async prepareFromAllowance(
+    sender: CoordinatorSender,
+    calls: Call[],
+    replacing: ReadonlySet<string>,
+  ): Promise<Result<PreparedTransaction[], DispatchError>> {
+    const book = await this.openAllowanceBook(sender, replacing);
+    if (book && !book.ok) return book;
+    const plan = book?.value.plan(calls);
+    const allowance = sender.handler.approval?.allowance;
+    if (!allowance || !plan?.fits) {
+      return err({
+        code: 'CHAIN_REJECTED',
+        message: `the payment expired unpaid and the allowance no longer covers it (${plan && !plan.fits ? plan.reason : 'the allowance is turned off'}); send it again to have it approved`,
+      });
+    }
+    return allowance.prepare(calls.map((call, i) => ({ call, limitId: plan.limitIds[i]! })));
   }
 
   /** Returns whether the rebroadcast's answer took the transaction out of PENDING (ADR-0064). */
@@ -1459,7 +1617,7 @@ export class Coordinator {
     log: Logger,
   ): Promise<boolean> {
     const { handler } = sender;
-    const senderAddress = sender.ref.address;
+    const senderAddress = signingAddress(sender);
     const [latest] = members;
     if (!latest || !handler.prepareResend) return false;
     const { signedBytes } = this.requireBroadcast(latest);
@@ -1894,6 +2052,41 @@ function expiredError(chain: Chain): DispatchError {
     code: 'CHAIN_REJECTED',
     message: `${chain} transaction expired without landing and was not resubmitted`,
   };
+}
+
+/**
+ * Which `sources` share one real transaction, from what `prepare` answered:
+ * byte-identical `unsignedTransaction` values are one broadcast (ADR-0027).
+ */
+function chunksOf<T>(
+  prepared: readonly PreparedTransaction[],
+  sources: readonly T[],
+  chain: Chain,
+): { prepared: PreparedTransaction; members: T[] }[] {
+  const chunks = new Map<UnsignedTransaction, { prepared: PreparedTransaction; members: T[] }>();
+  prepared.forEach((one, i) => {
+    const source = sources[i];
+    if (source === undefined) {
+      throw new Error(
+        `prepare() returned a PreparedTransaction at index ${i} with no matching input Call for chain ${chain} — a ChainHandler must return exactly one PreparedTransaction per input Call, in order.`,
+      );
+    }
+    const chunk = chunks.get(one.unsignedTransaction);
+    if (chunk) chunk.members.push(source);
+    else chunks.set(one.unsignedTransaction, { prepared: one, members: [source] });
+  });
+  return [...chunks.values()];
+}
+
+/** What a Multisig Sender's Calls cost the engine's key: a plain send from the allowance, or a Proposal and its execution. */
+function estimateMultisigCost(
+  approval: ApprovalCapability,
+  calls: Call[],
+  sender: string,
+  fromAllowance: boolean,
+): Promise<Result<Balance, DispatchError>> {
+  const allowance: AllowanceCapability | undefined = fromAllowance ? approval.allowance : undefined;
+  return allowance ? allowance.estimateCost(calls) : approval.estimateApprovalCost(calls, sender);
 }
 
 function callKey(dispatchId: string, callIndex: number): string {

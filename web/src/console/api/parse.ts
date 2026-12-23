@@ -47,6 +47,7 @@ import {
 } from '../../domain/flagRules';
 import type { ErrorDetail, ReadError } from '../../domain/errors';
 import type {
+  AllowanceLimit,
   AssetBalance,
   ForeignActivity,
   Holding,
@@ -718,6 +719,32 @@ function holding(value: unknown, path: string, name: (asset: string) => string):
   };
 }
 
+function allowanceLimits(
+  value: unknown,
+  path: string,
+  name: (asset: string) => string,
+): AllowanceLimit[] {
+  return list(object(value, path).limits, `${path}.limits`, (limit, at) => {
+    const json = object(limit, at);
+    const asset = string(json.asset, `${at}.asset`);
+    // A token the engine does not know has no decimals to read its amounts by.
+    const decimals = json.decimals === undefined ? 0 : integer(json.decimals, `${at}.decimals`);
+    const money = (raw: unknown, field: string): Money => ({
+      asset,
+      name: name(asset),
+      raw: rawAmount(raw, `${at}.${field}`),
+      decimals,
+    });
+    return {
+      amount: money(json.amount, 'amount'),
+      remaining: money(json.remaining, 'remaining'),
+      resetsAt: json.resetsAt === null ? null : date(json.resetsAt, `${at}.resetsAt`),
+      recipients:
+        json.recipients === null ? null : list(json.recipients, `${at}.recipients`, string),
+    };
+  });
+}
+
 function signerKey(value: unknown, path: string): SignerKey {
   const json = object(value, path);
   return {
@@ -767,6 +794,12 @@ function sender(value: unknown, path: string, names: AssetNames): Sender {
       address: string(multisig.address, `${path}.multisig.address`),
       threshold: read(multisig.threshold, `${path}.multisig.threshold`, integer),
       engineKey: string(multisig.engineKey, `${path}.multisig.engineKey`),
+      allowance:
+        multisig.allowance === null
+          ? null
+          : read(multisig.allowance, `${path}.multisig.allowance`, (value, at) =>
+              allowanceLimits(value, at, (asset) => names(chain, asset)),
+            ),
     },
     balances: list(json.balances, `${path}.balances`, (h, at) =>
       holding(h, at, (asset) => names(chain, asset)),

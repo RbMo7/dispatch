@@ -45,6 +45,25 @@ describe('resolveBaseSafeConfig', () => {
     );
   });
 
+  it('has the allowance off unless it is "true" (ADR-0069)', () => {
+    const allowance = (value?: string) =>
+      resolveBaseSafeConfig(
+        { ...safe, ...(value === undefined ? {} : { allowance: value }) },
+        84532,
+      )?.allowance;
+    expect(allowance()).toBe(false);
+    expect(allowance('')).toBe(false);
+    expect(allowance('false')).toBe(false);
+    expect(allowance('true')).toBe(true);
+    expect(() => allowance('yes')).toThrow(
+      /BASE_SAFE_ALLOWANCE must be "true" or "false", got "yes"/,
+    );
+    expect(() => resolveBaseSafeConfig({ ...single, allowance: 'true' }, 84532)).toThrow(
+      /BASE_SAFE_ALLOWANCE set while/,
+    );
+    expect(resolveBaseSafeConfig({ ...single, allowance: 'false' }, 84532)).toBeUndefined();
+  });
+
   it('applies the documented defaults per chain ID', () => {
     const sepolia = resolveBaseSafeConfig(safe, 84532);
     expect(sepolia).toEqual({
@@ -55,6 +74,7 @@ describe('resolveBaseSafeConfig', () => {
       approvalDeadlineMs: 259_200_000,
       approvalRewatchWindowMs: 2_592_000_000,
       bundleLimit: 50,
+      allowance: false,
     });
     expect(DEFAULT_APPROVAL_DEADLINE_MS).toBe(72 * 3600 * 1000);
     expect(DEFAULT_APPROVAL_REWATCH_WINDOW_MS).toBe(30 * 24 * 3600 * 1000);

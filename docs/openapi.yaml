@@ -3756,6 +3756,32 @@ components:
       properties:
         error: { type: string }
 
+    AllowanceLimit:
+      type: object
+      additionalProperties: false
+      required: [asset, amount, remaining, resetsAt, recipients]
+      properties:
+        asset: { type: string, description: 'The asset it limits, or the token address when the asset is not configured.' }
+        decimals: { type: integer }
+        amount:
+          $ref: '#/components/schemas/Amount'
+          description: The whole limit for one period, in the smallest unit.
+        remaining:
+          $ref: '#/components/schemas/Amount'
+          description: What is left of it now.
+        resetsAt:
+          description: When it next refills. `null` for a limit that never does.
+          oneOf:
+            - type: 'null'
+            - { type: string, format: date-time }
+        recipients:
+          description: |
+            The only recipients it may pay, from the Squads limit's own list and the Signer's
+            `allowedRecipients`. `null` for any recipient. Until the worker has read the Signer's
+            policy (see `signerKey`), only the Squads list counts here.
+          oneOf:
+            - type: 'null'
+            - { type: array, items: { type: string } }
     Sender:
       type: object
       additionalProperties: false
@@ -3793,7 +3819,7 @@ components:
             - type: 'null'
             - type: object
               additionalProperties: false
-              required: [address, threshold, engineKey]
+              required: [address, threshold, engineKey, allowance]
               properties:
                 address: { type: string, description: The Squads multisig account or the Safe. }
                 threshold:
@@ -3802,6 +3828,24 @@ components:
                     - type: integer
                     - $ref: '#/components/schemas/ReadError'
                 engineKey: { type: string, description: The engine's own key, the Squads member key or the Safe executor. }
+                allowance:
+                  description: |
+                    The spending limits the Approvers gave the engine's key, as the chain states them
+                    now. A Dispatch that fits them is paid without a Proposal, and its items carry no
+                    `approval`. `null` when the allowance is off, so every Dispatch waits for approval
+                    ([Multisig payouts](../guides/multisig.md#allowance)).
+                  oneOf:
+                    - type: 'null'
+                    - $ref: '#/components/schemas/ReadError'
+                    - title: Limits
+                      type: object
+                      additionalProperties: false
+                      required: [limits]
+                      properties:
+                        limits:
+                          type: array
+                          description: Empty when the Approvers have given the key none.
+                          items: { $ref: '#/components/schemas/AllowanceLimit' }
         balances:
           type: array
           description: The balances the Funding Check looks at.
@@ -3845,6 +3889,13 @@ components:
                 chainIds: { type: array, items: { type: integer } }
                 allowedSafe: { type: string }
                 allowedMultisig: { type: string }
+                allowSpendingLimit:
+                  type: boolean
+                  description: Whether the Signer signs payments from this key's allowance. Absent when it does not.
+                allowedRecipients:
+                  type: array
+                  description: The only recipients the Signer lets an allowance pay. Absent when it names none.
+                  items: { type: string }
                 readAt: { type: string, format: date-time }
             - title: A failed read
               type: object

@@ -255,6 +255,21 @@ describe('SignerClient.readPins (ADR-0055)', () => {
     );
   });
 
+  it('returns what the Signer says of a spending limit, and only true counts (ADR-0069)', async () => {
+    const read = async (body: object) => {
+      respondWith(new Response(JSON.stringify(body), { status: 200 }));
+      return new SignerClient('http://signer.local', 'tok').readPins('0xabc');
+    };
+    const allowed = { ...pins, allowSpendingLimit: true, allowedRecipients: ['0x111'] };
+
+    expect(await read(allowed)).toEqual({ kind: 'pins', pins: allowed });
+    expect(await read({ ...pins, allowSpendingLimit: 'true' })).toEqual({ kind: 'pins', pins });
+    // A list it cannot read must not look like no list, which means anyone.
+    expect(await read({ ...allowed, allowedRecipients: '0x111' })).toMatchObject({
+      kind: 'unreachable',
+    });
+  });
+
   it('reads a key with no pins as pins with none set', async () => {
     respondWith(new Response(JSON.stringify({ address: 'a', curve: 'ed25519' }), { status: 200 }));
 

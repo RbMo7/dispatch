@@ -150,6 +150,7 @@ describe('the API client', () => {
                 address: '8xQyR1sT2uV3wX4yZ5a6B7c8D9e1F2g3H4i5J6k7L8m9',
                 threshold: { error: 'RPC_UNAVAILABLE' },
                 engineKey: '3fJt3SpG7iWcYfo2MnP8b1LaP3eBhzZ57zHBxWSPWoZe',
+                allowance: { error: 'RPC_UNAVAILABLE' },
               },
               balances: [
                 {
@@ -180,6 +181,52 @@ describe('the API client', () => {
       { ok: false, error: 'RPC_UNAVAILABLE' },
     ]);
     expect(sender!.signerKey).toEqual({ ok: false, error: 'the Signer could not be reached' });
+  });
+
+  it("reads what is left of a Multisig Sender's allowance, and whether it is off", async () => {
+    const treasury = (allowance: unknown) => ({
+      chain: 'solana',
+      name: 'treasury',
+      default: false,
+      mode: 'squads',
+      address: 'Gx7kP2mWqR9tVbN4cLs8YdE3fHj6UaZ1oXeK5iMvQ2rv',
+      multisig: { address: 'Msig', threshold: 2, engineKey: 'Member', allowance },
+      balances: [],
+      signerKey: { status: 'not_read_yet' },
+      foreignActivity: null,
+    });
+    const limits = [
+      {
+        asset: 'USDC',
+        decimals: 6,
+        amount: '5000000000',
+        remaining: '1200000000',
+        resetsAt: '2026-11-02T00:00:00.000Z',
+        recipients: ['Ana'],
+      },
+      { asset: 'Mint111', amount: '10', remaining: '10', resetsAt: null, recipients: null },
+    ];
+    const { fetcher } = engine({
+      '/v1/senders': { status: 200, body: { senders: [treasury({ limits }), treasury(null)] } },
+    });
+
+    const [on, off] = await createApiClient('t', () => {}, fetcher).listSenders();
+
+    const usdc = { asset: 'USDC', name: 'USD Coin', decimals: 6 };
+    const unknown = { asset: 'Mint111', name: 'Mint111', decimals: 0, raw: '10' };
+    expect(on!.multisig!.allowance).toEqual({
+      ok: true,
+      value: [
+        {
+          amount: { ...usdc, raw: '5000000000' },
+          remaining: { ...usdc, raw: '1200000000' },
+          resetsAt: new Date('2026-11-02T00:00:00.000Z'),
+          recipients: ['Ana'],
+        },
+        { amount: unknown, remaining: unknown, resetsAt: null, recipients: null },
+      ],
+    });
+    expect(off!.multisig!.allowance).toBeNull();
   });
 
   it('reads a Signer key the worker has not read yet, and one it has', async () => {

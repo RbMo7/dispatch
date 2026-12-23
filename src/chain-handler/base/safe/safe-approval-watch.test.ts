@@ -110,6 +110,7 @@ async function setup(
     approvalDeadlineMs: 1,
     approvalRewatchWindowMs: 1,
     bundleLimit: options.bundleLimit ?? 50,
+    allowance: false,
   };
   const prepare = vi.fn<NonNullable<typeof options.prepare>>(
     options.prepare ?? ((items) => Promise.resolve(ok(preparedFor(items)))),

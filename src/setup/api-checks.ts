@@ -28,6 +28,7 @@ export function apiSetupChecks(
     database,
     chain: notInTheApi,
     multisigStartup: notInTheApi,
+    allowanceLimits: notInTheApi,
     apiEnvironment: notInTheApi,
     consoleBuilt,
     now: () => new Date(),

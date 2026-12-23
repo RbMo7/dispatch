@@ -3,6 +3,7 @@ import { Card } from '../../components/Card';
 import { MonoValue } from '../../components/MonoValue';
 import { type Chain, CHAINS } from '../../domain/chains';
 import {
+  type AllowanceLimit,
   type ForeignActivity,
   foreignNonces,
   free,
@@ -11,6 +12,7 @@ import {
   isShort,
   MODE_LABEL,
   pinnedToMultisig,
+  type Read,
   type Sender,
   senderKey,
 } from '../../domain/sender';
@@ -123,6 +125,8 @@ function SenderPanel({ sender }: { sender: Sender }) {
         <BalanceTable key={holding.holder} holding={holding} />
       ))}
 
+      {multisig?.allowance && <AllowanceBlock allowance={multisig.allowance} />}
+
       <SignerBlock sender={sender} />
     </Card>
   );
@@ -211,6 +215,59 @@ function BalanceTable({ holding }: { holding: Holding }) {
           })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+/** ADR-0069: what the engine may pay from this multisig without a vote, as the chain states it. */
+function AllowanceBlock({ allowance }: { allowance: Read<AllowanceLimit[]> }) {
+  return (
+    <div className={styles.holding}>
+      <div className={styles.holdingHead}>
+        <span className={styles.holdingName}>Allowance</span>
+        <span className={styles.kvNote}>paid without a vote</span>
+      </div>
+      {!allowance.ok ? (
+        <p className={styles.fieldError}>
+          Unread: {allowance.error}. Every payment waits for approval until it can be read.
+        </p>
+      ) : allowance.value.length === 0 ? (
+        <p className={styles.foreignText}>
+          The Approvers have not given the engine&apos;s key a spending limit. Every payment waits
+          for approval.
+        </p>
+      ) : (
+        <table className={styles.balanceTable}>
+          <thead>
+            <tr>
+              <th scope="col">Asset</th>
+              <th scope="col">Left</th>
+              <th scope="col">Limit</th>
+              <th scope="col">Refills</th>
+              <th scope="col">Pays</th>
+            </tr>
+          </thead>
+          <tbody>
+            {allowance.value.map((limit, i) => (
+              <tr key={i}>
+                <th scope="row">{limit.amount.asset}</th>
+                <td>
+                  <Amount {...limit.remaining} variant="plain" />
+                </td>
+                <td>
+                  <Amount {...limit.amount} variant="plain" />
+                </td>
+                <td>{limit.resetsAt ? limit.resetsAt.toLocaleString() : 'Never'}</td>
+                <td title={limit.recipients?.join('\n')}>
+                  {limit.recipients === null
+                    ? 'Anyone'
+                    : `${limit.recipients.length} ${limit.recipients.length === 1 ? 'recipient' : 'recipients'}`}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }
