@@ -11,15 +11,26 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import path from 'node:path';
 
+import { PublicKey } from '@solana/web3.js';
 import postgres from 'postgres';
 
-import { baseAddress, readJson, REPO_ROOT, senderKeys, statePath, writeJson } from './config.js';
+import {
+  type Assets,
+  baseAddress,
+  readJson,
+  REPO_ROOT,
+  senderKeys,
+  statePath,
+  writeJson,
+} from './config.js';
 import {
   APPROVER_LABELS,
   type Multisigs,
   prepareMultisigs,
+  SAFE_SERVICE,
   safeKeys,
   squadsKeys,
+  squadsSpendingLimits,
 } from './multisig.js';
 import { prepareAssets, prepareExtraToken } from './prepare.js';
 
@@ -59,7 +70,7 @@ async function admin<T>(work: (sql: postgres.Sql) => Promise<T>): Promise<T> {
 /** Row 11's Proposals time out this long after they are created, so the run can watch one do it. */
 const SQUADS_DEADLINE_MS = Number(process.env.FLOWS_SQUADS_DEADLINE_MS ?? 180_000);
 
-function writeEngineConfig(multisigs: Multisigs) {
+function writeEngineConfig(assets: Assets, multisigs: Multisigs) {
   const keys = senderKeys();
   const squads = squadsKeys();
   const safe = safeKeys();
@@ -81,6 +92,12 @@ function writeEngineConfig(multisigs: Multisigs) {
           multisig: multisigs.squads.multisig,
           memberKey: multisigs.squads.member,
           approvalDeadlineMs: SQUADS_DEADLINE_MS,
+          allowance: true,
+          // Named, because not every RPC serves the lookup by multisig.
+          spendingLimits: squadsSpendingLimits(
+            assets,
+            new PublicKey(multisigs.squads.multisig),
+          ).map(({ address }) => address.toBase58()),
           approvers: labels(multisigs.squads.voters),
         },
       },
@@ -94,6 +111,8 @@ function writeEngineConfig(multisigs: Multisigs) {
           mode: 'safe',
           safe: multisigs.safe.safe,
           executor: multisigs.safe.executor,
+          txServiceUrl: SAFE_SERVICE,
+          allowance: true,
           approvers: labels(multisigs.safe.owners),
         },
       },
@@ -109,13 +128,19 @@ function writeEngineConfig(multisigs: Multisigs) {
       curve: 'ed25519',
       backend: 'keyfile',
       keyRef: 'squads-member',
-      policy: { allowedMultisig: multisigs.squads.multisig },
+      policy: { allowedMultisig: multisigs.squads.multisig, allowSpendingLimit: true },
     },
     [multisigs.safe.executor]: {
       curve: 'secp256k1',
       backend: 'keyfile',
       keyRef: 'safe-executor',
-      policy: { chainIds: [84532], allowedSafe: multisigs.safe.safe },
+      // Squads holds the list of recipients on chain; for a Safe only the Signer can.
+      policy: {
+        chainIds: [84532],
+        allowedSafe: multisigs.safe.safe,
+        allowSpendingLimit: true,
+        allowedRecipients: [base.payouts],
+      },
     },
   });
   const seed = (kp: { secretKey: Uint8Array }) =>
@@ -164,7 +189,7 @@ async function up(): Promise<EngineHandle> {
   if (existsSync(ENGINE_FILE)) throw new Error(`${ENGINE_FILE} exists: run "down" first`);
   const assets = await prepareAssets();
   await prepareExtraToken();
-  writeEngineConfig(await prepareMultisigs(assets));
+  writeEngineConfig(assets, await prepareMultisigs(assets));
   mkdirSync(statePath('logs'), { recursive: true });
 
   await admin(async (sql) => {

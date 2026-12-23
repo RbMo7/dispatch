@@ -65,6 +65,8 @@ type ApprovalView = {
   approvals: number;
   threshold: number;
   state: string;
+  /** Empty until the engine has read the Proposal from the chain. */
+  approvers: unknown[];
   chainRef: { transactionIndex?: number; safeTxHash?: `0x${string}` };
 };
 const approvalOf = (d: DispatchView) =>
@@ -103,6 +105,64 @@ async function proxyLog(ctx: FlowContext): Promise<string[]> {
     detail: string;
   }[];
   return log.map((l) => `proxy ${l.trap}: ${l.detail}`);
+}
+
+/**
+ * Rows 15 and 16: two small payments from `treasury` that fit the allowance
+ * its Approvers gave the engine's key, then a Dispatch of one that fits and
+ * one that does not. The first must confirm with no Proposal at all, and the
+ * second must wait for a vote as a whole.
+ */
+async function allowanceRow(
+  ctx: FlowContext,
+  row: {
+    chain: 'solana' | 'base';
+    recipient: string;
+    native: { asset: string; amount: string };
+    token: { asset: string; amount: string; overLimit: string };
+    /** Casts the votes a Proposal needs, and names it. */
+    approve: (view: DispatchView) => Promise<string>;
+  },
+): Promise<FlowResult> {
+  const pay = ({ asset, amount }: { asset: string; amount: string }) => ({
+    type: 'payment',
+    recipient: row.recipient,
+    asset,
+    amount,
+  });
+  const inside = await settle(ctx, `${row.chain}-allowance-inside`, {
+    chain: row.chain,
+    sender: 'treasury',
+    items: [pay(row.native), pay(row.token)],
+  });
+  if (inside.view.status !== 'confirmed' || approvalOf(inside.view))
+    throw new Error(`the payment inside the allowance: ${summarize(inside)}`);
+
+  const overId = await ctx.api.submit(ctx.key(`${row.chain}-allowance-over`), {
+    chain: row.chain,
+    sender: 'treasury',
+    items: [pay(row.native), pay({ ...row.token, amount: row.token.overLimit })],
+  });
+  const proposed = (d: DispatchView) => (approvalOf(d)?.approvers.length ?? 0) > 0;
+  const waiting = await ctx.api.waitUntil(overId, (d) => proposed(d) || settled(d), 4 * 60_000);
+  if (!proposed(waiting) || waiting.items?.some((i) => !(i as { approval?: unknown }).approval)) {
+    const ended = { label: `${row.chain}-allowance-over`, dispatchId: overId, view: waiting };
+    throw new Error(
+      `the Dispatch over the allowance did not wait for approval as a whole: ${summarize(ended)}`,
+    );
+  }
+  const shot = await ctx.shoot('over-waiting', `/console/dispatches?dispatch=${overId}`);
+  const proposal = await row.approve(waiting);
+  const over: Shot = {
+    label: `${row.chain}-allowance-over`,
+    dispatchId: overId,
+    view: await ctx.api.waitUntil(overId, settled, 6 * 60_000),
+  };
+  return {
+    dispatches: [inside, over],
+    pages: [{ name: 'senders', path: '/console/senders' }],
+    notes: [`${proposal}; while awaiting: ${shot}`, summarize(inside), summarize(over)],
+  };
 }
 
 export const FLOWS: Flow[] = [
@@ -476,7 +536,8 @@ export const FLOWS: Flow[] = [
         voters: keys.voters,
         human: keys.member,
       };
-      const proposed = (d: DispatchView) => approvalOf(d)?.chainRef.transactionIndex !== undefined;
+      // The engine writes a Proposal down before it creates it, so a vote waits until it is on chain.
+      const proposed = (d: DispatchView) => (approvalOf(d)?.approvers.length ?? 0) > 0;
       const votes = (n: number) => (d: DispatchView) =>
         (approvalOf(d)?.approvals ?? 0) >= n || settled(d);
       const moments: string[] = [];
@@ -610,6 +671,54 @@ export const FLOWS: Flow[] = [
           summarize(shot),
         ],
       };
+    },
+  },
+  {
+    row: '15',
+    title:
+      'Squads allowance: a payment inside the spending limit goes out without a vote, a bigger one waits for one',
+    async run(ctx) {
+      if (!ctx.multisigs) throw new Skip('the run made no Squads multisig (no multisigs.json)');
+      const keys = squadsKeys();
+      const fixture = {
+        multisig: new PublicKey(ctx.multisigs.squads.multisig),
+        vault: new PublicKey(ctx.multisigs.squads.vault),
+        member: keys.member,
+        voters: keys.voters,
+        human: keys.member,
+      };
+      return allowanceRow(ctx, {
+        chain: 'solana',
+        recipient: ctx.wallets.solana.payouts,
+        native: { asset: 'SOL', amount: '500000' },
+        token: { asset: 'FSPL', amount: '400000', overLimit: '2500000' },
+        async approve(view) {
+          const index = approvalOf(view)!.chainRef.transactionIndex!;
+          for (const voter of keys.voters.slice(0, 2))
+            await castVote(solana, fixture, voter, index, 'approve');
+          return `proposal ${index}`;
+        },
+      });
+    },
+  },
+  {
+    row: '16',
+    title:
+      'Safe allowance: a payment inside the allowance goes out without a signature, a bigger one waits for two',
+    async run(ctx) {
+      if (!ctx.multisigs) throw new Skip('the run made no Safe (no multisigs.json)');
+      const { owners } = safeKeys();
+      return allowanceRow(ctx, {
+        chain: 'base',
+        recipient: ctx.wallets.base.payouts,
+        native: { asset: 'ETH', amount: '500000000000' },
+        token: { asset: 'FLOW', amount: '400000', overLimit: '2500000' },
+        async approve(view) {
+          const { safeTxHash } = approvalOf(view)!.chainRef;
+          for (const owner of owners.slice(0, 2)) await confirmSafeTx(owner, safeTxHash!);
+          return `safeTxHash ${safeTxHash}`;
+        },
+      });
     },
   },
   {

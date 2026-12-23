@@ -1,6 +1,6 @@
 # Live flow coverage
 
-A repeatable run that drives each kind of Dispatch through a real engine on Solana devnet and Base Sepolia, and saves console screenshots of every Dispatch's Flow, Items and Details. It covers every row of the Live flow coverage table in `.scratch/flow-coverage/spec.md`, 1 to 14, including a Squads multisig and a Safe the run creates.
+A repeatable run that drives each kind of Dispatch through a real engine on Solana devnet and Base Sepolia, and saves console screenshots of every Dispatch's Flow, Items and Details. It covers every row of the Live flow coverage table in `.scratch/flow-coverage/spec.md`, 1 to 14, including a Squads multisig and a Safe the run creates, and the two allowance flows of `.scratch/spending-allowance/spec.md`, 15 and 16.
 
 It spends testnet funds. Run it by hand, never in CI.
 
@@ -30,11 +30,26 @@ Then `multisig.ts` creates the two Multisig Senders once and caches them in `mul
 - **Squads, on devnet.** A 2-of-3 multisig made with `multisig_create_v2`: three voters, the engine's member key with Initiate and Execute as its rent collector, no time lock and no config authority. The member, the vault and the voters are funded from the devnet wallet, and the vault gets 20 `FSPL`.
 - **Safe, on Base Sepolia.** A Safe 1.4.1 with three owners and a threshold of 2, created through the canonical `SafeProxyFactory`. The engine's executor is registered with the hosted Safe Transaction Service as a delegate, signed by the first owner. The executor gets ETH for gas, and the Safe gets ETH and `FLOW` to pay out.
 
+Both also give the engine's key an allowance: a daily spending limit in the native asset and one in the test token, which on Squads may pay only the `payouts` wallet. The multisig's own members vote each one in. The `treasury` Senders have `allowance` on, with the Squads limits named in `spendingLimits`, and the Signer policies set `allowSpendingLimit`, with `allowedRecipients` on the Safe's. Rows 11 and 12 pay the `refunds` wallet, which neither allowance may pay, so they still wait for votes.
+
 Every multisig key is a throwaway in `keys/`. Each chain has three Senders: `payouts` (the funded keys, the default), `refunds` (a key the run makes and funds through the engine) and `treasury` (the multisig, with its Approvers named). The dev Signer holds the multisig keys under the `allowedMultisig` and `allowedSafe` policies the engine's pin check reads. Row 11's Proposals time out 3 minutes after they are created (`FLOWS_SQUADS_DEADLINE_MS`), so the run can watch one do it.
 
 The hosted Safe Transaction Service allows 2 requests a second without an API key, so `up` starts the worker only once the API answers: both run the Safe Sender's startup checks.
 
 For someone watching the console while it runs, `FLOWS_PACE_MS=20000` leaves each row's end state, and the held Dispatch in row 13, on screen for 20 seconds, and `FLOWS_LIVE_LOG=<file>` appends a line for each row and each Dispatch submitted, with its id.
+
+### Without Base Sepolia funds
+
+The Base rows also run against a local fork, which has the real Safe, MultiSend and allowance module contracts. Safe's hosted service cannot see a fork, so `safe-service.ts` stands in for it: it keeps proposals, confirmations and delegates in memory, and holds the fork's base fee steady.
+
+```sh
+anvil --fork-url https://sepolia.base.org --port 18545      # then fund the Base key with anvil_setBalance
+export BASE_SEPOLIA_RPC_URL=http://127.0.0.1:18545
+export FLOWS_SAFE_SERVICE_URL=http://127.0.0.1:8504
+pnpm tsx scripts/flows/safe-service.ts &                    # FLOWS_SAFE_SERVICE_PORT to change the port
+```
+
+A pass on a fork says nothing about the hosted service. Run rows 12 and 16 on Base Sepolia for that.
 
 To run against another engine, skip `local-engine.ts` and set `FLOWS_ENGINE_URL`, `FLOWS_AUTH_TOKEN` and `FLOWS_OPERATOR_TOKEN`. That engine must know the same assets and Senders. Rows 9 and 10 also need its RPCs to go through `rpc-proxy.ts` (`FLOWS_PROXY_URL`); without it they are recorded as skipped.
 
@@ -54,20 +69,23 @@ To run against another engine, skip `local-engine.ts` and set `FLOWS_ENGINE_URL`
 | 9 | Fee bump | The proxy reports a quarter of the real base fee for 20 seconds, so the first transaction is underpriced; `retryPolicy: true` and `BASE_STUCK_AFTER_MS=30000` make the engine bump it |
 | 11 | Squads multisig | `treasury` pays SOL and `FSPL`; one voter approves, the console is photographed at 1 of 2, a second approves and the engine executes. A second Proposal gets one approval and is left to time out |
 | 12 | Safe multisig | `treasury` pays ETH and `FLOW`; the engine proposes as the delegate, one owner confirms through the service, the console is photographed at 1 of 2, a second confirms and the engine executes |
+| 15 | Squads allowance | A Dispatch inside the spending limits confirms with no Proposal; one with an item over them waits as a whole, gets two votes and executes |
+| 16 | Safe allowance | The same through Safe's allowance module, one transaction per payment |
 | 13 | Held, released, cancelled | A scoped `item_over` rule holds two payments; one is released, one cancelled, the rule is disabled |
 | 10 | Solana expiry and resend | The proxy answers the engine's next `getLatestBlockhash` with one captured at the start of the run, by then expired, so the engine must resubmit |
 
 ## Output
 
 - `shots/<row>-<label>-<view>.png`, with `<view>` one of `flow`, `items` or `details`, and a `.txt` beside each with the page's visible text. A Relay Dispatch's Items tab shows its one transaction; against an engine too old to read the signed bytes it has no Items tab, and its `items` shot shows the Flow tab.
-- `shots/<row>-<page>.png` for whole pages: Overview, Activity, Dispatches, Rejected and Assets for row 3; Contracts for row 4; each Proposal at 0 and 1 of 2 approvals for rows 11 and 12, and Senders for row 11; the Held page and the held Dispatch while it waits for row 13; Senders for row 14.
+- `shots/<row>-<page>.png` for whole pages: Overview, Activity, Dispatches, Rejected and Assets for row 3; Contracts for row 4; each Proposal at 0 and 1 of 2 approvals for rows 11 and 12, and Senders for row 11; the Dispatch that waits for rows 15 and 16; the Held page and the held Dispatch while it waits for row 13; Senders for row 14.
 - `results-<runId>.json`: each row's outcome (`ran`, `skipped` or `failed`, with the reason), its Dispatch ids, end states and notes, and every wallet's balance before and after, which is what the run spent.
 
 ## Files
 
 - `config.ts` holds the paths, keys and RPC URLs.
 - `prepare.ts` and `contracts.ts` create the test assets.
-- `multisig.ts` creates the Squads multisig and the Safe, and confirms Safe transactions as an owner.
+- `multisig.ts` creates the Squads multisig and the Safe with their allowances, and confirms Safe transactions as an owner.
+- `safe-service.ts` stands in for Safe's hosted service on a local fork.
 - `rpc-proxy.ts` passes JSON-RPC through and rewrites the two answers rows 9 and 10 need.
 - `local-engine.ts` starts and stops the throwaway engine.
 - `engine-api.ts` is the small `/v1` client.
