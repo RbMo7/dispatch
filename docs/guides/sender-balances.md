@@ -143,7 +143,7 @@ If the Multisig Sender has an [allowance](./multisig.md#allowance), `multisig.al
 
 ## 4. Check the Signer's key
 
-`signerKey` is what the Signer reported about the key the engine signs with: its `address`, its `curve`, and each pin its policy sets (`chainIds`, `allowedSafe`, `allowedMultisig`, and with an allowance `allowSpendingLimit` and `allowedRecipients`). The API never calls the Signer. The worker reads this when it starts and every five minutes after, and `readAt` says when it last did, so it can be up to five minutes behind a change to the Signer's policy.
+`signerKey` is what the Signer reported about the key the engine signs with: its `address`, its `curve`, and each pin its policy sets (`chainIds`, `allowedSafe`, `allowedMultisig`, `maxFeePerTransaction`, `requireSignedPayments`, and with an allowance `allowSpendingLimit` and `allowedRecipients`). The API never calls the Signer. The worker reads this when it starts and every five minutes after, and `readAt` says when it last did, so it can be up to five minutes behind a change to the Signer's policy.
 
 - Before the worker's first read, `signerKey` is `{ "status": "not_read_yet" }`.
 - A failed read is `{ "error": "...", "readAt": "..." }`. The error says the Signer has no key for this address, is too old to report a policy, or could not be reached.

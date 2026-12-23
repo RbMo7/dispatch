@@ -154,6 +154,9 @@ The Signer reads these from its own environment. [`signer/README.md`](../../sign
 | `SIGNER_AUTH_TOKEN` | none, required | The bearer token the worker must send. The Signer refuses to start without one. | Always. A fresh random value per environment. |
 | `SIGNER_CONFIG` | none, required | The path to the JSON file that maps each address to its `curve`, `backend`, `keyRef` and optional `policy` | Always |
 | `PORT` | `8421` | The Signer's HTTP port. It listens on every interface, in plain HTTP. | When 8421 is taken |
+| `SIGNER_RECORD` | none | The file where the Signer records every payment it signs from a signed list. Required only if a policy has `requireSignedPayments`. Compose sets it, on a volume of its own. | With [signed lists](./signer.md#pay-only-from-signed-lists) |
+| `SIGNER_BASE_RPC_URL` | none | The Signer's own view of Base. Required only if a Base key's policy has `requireSignedPayments`. | With signed lists on Base. Use another provider than the engine's. |
+| `SIGNER_SOLANA_RPC_URL` | none | The Signer's own view of Solana. Required only if a Solana key's policy has `requireSignedPayments`. | With signed lists on Solana. Use another provider than the engine's. |
 | `SIGNER_KEYFILE` | none | The `keyfile` backend's JSON file of raw keys. Development only. Required only if the config names `keyfile`. | Never in production |
 | `SIGNER_KEYSTORE_DIR` | none | The `local` backend's directory of encrypted key files. Required only if the config names `local`. Also read by `pnpm signer keys`. | With `local` |
 | `SIGNER_KEYSTORE_PASSPHRASE` | none | The `local` backend's passphrase. Set this or the next one, not both. | Prefer the file |

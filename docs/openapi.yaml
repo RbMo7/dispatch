@@ -93,6 +93,11 @@ paths:
         with `UNKNOWN_SENDER`, and leaving it out on a chain with no default is a `400` with
         `SENDER_REQUIRED`. A Relay Dispatch has no Sender and refuses the field.
 
+        Your own system can sign the payments, so that only what it signed can be paid. Send the signed
+        list as `signedPayments` instead of `items`. A Sender whose key accepts nothing else refuses
+        `items` with `SIGNED_PAYMENTS_REQUIRED`. [Sign your payments](./guides/signed-payments.md) shows
+        how to make a list.
+
         To pay through an aggregator contract on Base, add `bulkCall`. To relay a transaction your user
         signed, send `mode: "relay"` and `signedTransaction` instead of `items`. The
         [guides](./guides/send-payments.md) walk through each.
@@ -105,6 +110,7 @@ paths:
             schema:
               oneOf:
                 - $ref: '#/components/schemas/ManagedDispatchRequest'
+                - $ref: '#/components/schemas/SignedDispatchRequest'
                 - $ref: '#/components/schemas/RelayDispatchRequest'
             examples:
               payBase:
@@ -236,6 +242,28 @@ paths:
                       recipient: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
                       asset: ETH
                       amount: '250000000000000'
+              paySignedList:
+                summary: Pay from a list your own system signed
+                value:
+                  chain: base
+                  sender: signed
+                  signedPayments: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXBheW1lbnRzK2p3dCJ9.eyJqdGkiOiJwYXlyb2xsLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU2ODAsImV4cCI6MTc5ODEyMjA4MCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4YUIxODk1NmIyZmJCNjJlOTUyMDIxQjcwMEEyODY2NjEyNzQzOTM2NiIsInBheW1lbnRzIjpbeyJyZWNpcGllbnQiOiIweDhiYTFmMTA5NTUxYkQ0MzI4MDMwMTI2NDVBYzEzNmRkZDY0REJBNzIiLCJhc3NldCI6IkVUSCIsImFtb3VudCI6IjUwMDAwMDAwMDAwMDAwIn1dfQ.dzzwZFPtPoMzlV9bk01S0x9PdB6aCx0oiA4H9ndEn5za2Arbn1cb0tGAamGmHY19A4LdOdTDuRds_dDwrY4gAA
+              signedListRequired:
+                summary: Plain items for a Sender that pays only from signed lists
+                value:
+                  chain: base
+                  sender: signed
+                  items:
+                    - type: payment
+                      recipient: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                      asset: ETH
+                      amount: '1'
+              signedListExpired:
+                summary: A signed list past its expiry time
+                value:
+                  chain: base
+                  sender: signed
+                  signedPayments: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXBheW1lbnRzK2p3dCJ9.eyJqdGkiOiJzaG9ydCIsImlhdCI6MTc5ODAzNTY5NywiZXhwIjoxNzk4MDM1Njk5LCJuZXR3b3JrIjoiZWlwMTU1Ojg0NTMyIiwic2VuZGVyIjoiMHhhQjE4OTU2YjJmYkI2MmU5NTIwMjFCNzAwQTI4NjY2MTI3NDM5MzY2IiwicGF5bWVudHMiOlt7InJlY2lwaWVudCI6IjB4OGJhMWYxMDk1NTFiRDQzMjgwMzAxMjY0NUFjMTM2ZGRkNjREQkE3MiIsImFzc2V0IjoiRVRIIiwiYW1vdW50IjoiNTAwMDAwMDAwMDAwMDAifV19.wkovD4mErZrDhQvUCIUgGSZub87O-9c_OwruaBclJ4o5XNa8HbkGDMtCw4spYv6J-tARdjNVJGZGuI-Zs8O3Dg
               unknownSender:
                 summary: A Sender the chain does not have
                 value:
@@ -382,6 +410,9 @@ paths:
                 payFromTreasury:
                   summary: Pay from a named Sender
                   value: { dispatchId: 0b6e4f2a-8c31-4d97-a5e2-9f1c3d7b8a60, status: queued }
+                paySignedList:
+                  summary: Pay from a list your own system signed
+                  value: { dispatchId: 1725e773-cae8-4385-b322-153ce29edbaa, status: queued }
                 heldBase:
                   summary: Held by a Flag Rule
                   value: { dispatchId: 3f8e2a61-9c4d-4b7e-8f12-6a5d0c9e4b27, status: held }
@@ -440,6 +471,16 @@ paths:
                   value:
                     code: UNKNOWN_SENDER
                     message: 'base has no Sender named "ops" (payouts, treasury)'
+                signedListRequired:
+                  summary: Plain items for a Sender that pays only from signed lists
+                  value:
+                    code: SIGNED_PAYMENTS_REQUIRED
+                    message: 'the Sender "signed" pays only from a signed payment list: send signedPayments instead of items'
+                signedListExpired:
+                  summary: A signed list past its expiry time
+                  value:
+                    code: INVALID_SIGNED_PAYMENTS
+                    message: 'signedPayments cannot be used: it expired at 2026-12-23T14:21:39.000Z'
                 relayWithSender:
                   summary: A Relay Dispatch that names a Sender
                   value:
@@ -596,6 +637,26 @@ paths:
                           chainDetail:
                             asset: ETH
                             short: '17823374504336'
+                paySignedList:
+                  summary: A Dispatch sent as a signed list
+                  value:
+                    dispatchId: 1725e773-cae8-4385-b322-153ce29edbaa
+                    mode: managed
+                    chain: base
+                    sender: { name: signed, address: '0xaB18956b2fbB62e952021B700A28666127439366' }
+                    createdAt: '2026-12-23T14:21:20.955Z'
+                    status: confirmed
+                    retryPolicy: false
+                    signedPayments: { issuedAt: '2026-12-23T14:21:20.000Z', expiresAt: '2026-12-24T14:21:20.000Z' }
+                    items:
+                      - type: payment
+                        recipient: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                        asset: ETH
+                        decimals: 18
+                        amount: '50000000000000'
+                        status: confirmed
+                        transactionHash: '0xab395845e15da9a9e21ea48ce84b5cc3a2d0d8beb4421fb7bf5504fa9af0891d'
+                        error: null
                 relay:
                   summary: A Relay Dispatch on Solana
                   value:
@@ -2922,6 +2983,9 @@ components:
         resubmitCancelled: { value: refund-7731 }
         heldBase: { value: payout-9912 }
         payFromTreasury: { value: treasury-2026-11-01 }
+        paySignedList: { value: payroll-2026-12 }
+        signedListRequired: { value: probe-plain-items }
+        signedListExpired: { value: short }
         unknownSender: { value: probe-unknown-sender }
         relayWithSender: { value: probe-relay-sender }
         unknownAsset: { value: probe-unknown-asset }
@@ -2943,6 +3007,7 @@ components:
         managedWithTimeline: { value: 8764d2b3-87f4-4b47-ba9e-fc3a0295b4d0 }
         callExplainedSolana: { value: 4ce57f6b-3dd2-4bef-89ef-57e8ab66c2a9 }
         callUndecodedBase: { value: dafa9a9b-2759-45b9-9585-70890a2ec7bf }
+        paySignedList: { value: 1725e773-cae8-4385-b322-153ce29edbaa }
         relay: { value: 78dbeb88-ec45-4e73-bf74-f71434302ba4 }
         cancelled: { value: ecf5aff7-d3ce-4c72-92ed-06f910c7b5f2 }
         alreadyClaimed: { value: 1a2f3f9f-0e2e-461c-b12c-e31391f1d5b4 }
@@ -3153,6 +3218,33 @@ components:
           description: Whether the engine may raise the fee of a stuck Base transaction. Left out, the operator's `DEFAULT_RETRY_POLICY` applies, which is off unless the operator turns it on. Fixed for the Dispatch's whole life.
         bulkCall: { $ref: '#/components/schemas/BulkCall' }
 
+    SignedDispatchRequest:
+      title: A Managed Dispatch from a signed list
+      type: object
+      additionalProperties: false
+      required: [chain, signedPayments]
+      properties:
+        chain: { $ref: '#/components/schemas/Chain' }
+        sender:
+          type: string
+          minLength: 1
+          description: The name of the configured Sender that pays. The list must name its address. Left out, the chain's default Sender pays.
+        mode:
+          type: string
+          enum: [managed]
+          default: managed
+          description: Leave it out, or send `managed`.
+        signedPayments:
+          type: string
+          minLength: 1
+          description: |
+            The payments, signed by your own system: a compact JWS with an Ed25519 signature, whose `jti` is
+            the `Idempotency-Key`. It becomes one `payment` item per payment, in its order.
+            [Sign your payments](./guides/signed-payments.md) lists its claims.
+        retryPolicy:
+          type: boolean
+          description: Whether the engine may raise the fee of a stuck Base transaction, as on any Managed Dispatch.
+
     RelayDispatchRequest:
       title: A Relay Dispatch
       type: object
@@ -3208,6 +3300,9 @@ components:
             - CHAIN_NOT_ENABLED
             - UNKNOWN_SENDER
             - SENDER_REQUIRED
+            - SIGNED_PAYMENTS_REQUIRED
+            - INVALID_SIGNED_PAYMENTS
+            - ALREADY_SENT
             - NONCE_ALREADY_USED
             - APPROVAL_REJECTED
             - APPROVAL_TIMEOUT
@@ -3654,6 +3749,14 @@ components:
             label: { type: string }
             maxBatchSize: { type: integer, minimum: 1 }
             allowFailure: { type: boolean }
+        signedPayments:
+          type: object
+          additionalProperties: false
+          required: [issuedAt, expiresAt]
+          description: Only on a Dispatch sent as a signed list. When the list was signed, and when it stops being valid.
+          properties:
+            issuedAt: { type: string, format: date-time }
+            expiresAt: { type: string, format: date-time }
         items:
           type: array
           description: One entry per item, in the order you sent them. Each repeats what you asked for and adds its own outcome.
@@ -3895,6 +3998,13 @@ components:
                 allowedRecipients:
                   type: array
                   description: The only recipients the Signer lets an allowance pay. Absent when it names none.
+                  items: { type: string }
+                maxFeePerTransaction:
+                  $ref: '#/components/schemas/Amount'
+                  description: The most one transaction may cost in network fees, in wei or lamports. Absent when there is no cap.
+                requireSignedPayments:
+                  type: array
+                  description: The public keys whose signed lists this key pays from. Absent when it needs no signed list.
                   items: { type: string }
                 readAt: { type: string, format: date-time }
             - title: A failed read

@@ -125,4 +125,5 @@ Never send again an item that is `broadcasting`, and check the chain first for o
 ## Next steps
 
 - [Track a Dispatch to confirmation](./track.md) and read its timeline.
+- [Sign your payments](./signed-payments.md), so a hacked Dispatch server cannot pay anyone you did not sign for.
 - [Call a contract or program](./call-a-contract.md) in the same Dispatch as your payments.
