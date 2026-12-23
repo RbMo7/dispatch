@@ -8,6 +8,7 @@ import { CURVES, type Curve, type KeyBackend } from './backends/key-backend.js';
 import { lookupKey, type AddressEntry } from './config.js';
 import { evaluatePolicy, evaluateSafeTransactionPolicy } from './policy.js';
 import { parseSafeTransaction, safeSignature, safeTransactionDigest } from './safe-transaction.js';
+import type { SignedPayments, SignedPaymentsDecision } from './signed-payments.js';
 
 /** A configured address with the backend holding its key. */
 export type KeyringEntry = { entry: AddressEntry; backend: KeyBackend };
@@ -16,11 +17,14 @@ export type KeyringEntry = { entry: AddressEntry; backend: KeyBackend };
 export type Keyring = ReadonlyMap<string, KeyringEntry>;
 
 /**
- * `refused` is a policy refusal (403); `rejected` a request the Signer
- * would never sign (400, 401, 404); `failed` the Signer's own failure;
- * `read` a policy read (ADR-0055) that was answered, with no signature made.
+ * `refused` is a policy refusal (403); `not-yet` a payment that may be asked
+ * for again later, and `already-sent` one the chain already has (both 409,
+ * ADR-0070); `rejected` a request the Signer would never
+ * sign (400, 401, 404); `failed` the Signer's own failure; `read` a policy
+ * read (ADR-0055) that was answered, with no signature made.
  */
-export type AuditDecision = 'signed' | 'read' | 'refused' | 'rejected' | 'failed';
+export type AuditDecision =
+  'signed' | 'read' | 'refused' | 'not-yet' | 'already-sent' | 'rejected' | 'failed';
 
 export type AuditRecord = {
   time: string;
@@ -32,14 +36,17 @@ export type AuditRecord = {
   kind?: 'safeTransaction' | 'policy-read' | undefined;
   safe?: string | undefined;
   safeNonce?: string | undefined;
+  /** ADR-0070: the payment lists it paid from, and which payments of each. */
+  paymentLists?: { id: string; items: number[] }[] | undefined;
   decision: AuditDecision;
   status: number;
   reason?: string | undefined;
 };
 
-function decisionFor(status: number, kind: AuditRecord['kind']): AuditDecision {
+function decisionFor({ status, kind, body }: Outcome): AuditDecision {
   if (status === 200) return kind === 'policy-read' ? 'read' : 'signed';
   if (status === 403) return 'refused';
+  if (status === 409) return body.transactionId === undefined ? 'not-yet' : 'already-sent';
   return status < 500 ? 'rejected' : 'failed';
 }
 
@@ -53,6 +60,7 @@ type Outcome = {
   kind?: 'safeTransaction' | 'policy-read';
   safe?: string;
   safeNonce?: string;
+  paymentLists?: { id: string; items: number[] }[];
 };
 
 async function readBody(req: IncomingMessage): Promise<string> {
@@ -71,21 +79,35 @@ function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** The EVM transaction hash once `signature` (r || s || recovery) is applied, as the engine will serialize it. */
+const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+/**
+ * The EVM transaction hash once `signature` (r || s || recovery) is applied.
+ * A backend may answer with a high s, which no node accepts (EIP-2); the
+ * engine sends its low twin, so that one is hashed. The payment record looks
+ * the transaction up by this hash (ADR-0070), so it must be the one that lands.
+ */
 function evmTransactionHash(
   transaction: ReturnType<typeof parseTransaction>,
   signature: Uint8Array,
 ): string {
+  const s = BigInt(toHex(signature.subarray(32, 64)));
+  const yParity = signature[64] ?? 0;
+  const high = s > SECP256K1_N / 2n;
   return keccak256(
     serializeTransaction(transaction, {
       r: toHex(signature.subarray(0, 32)),
-      s: toHex(signature.subarray(32, 64)),
-      yParity: signature[64] ?? 0,
+      s: toHex(high ? SECP256K1_N - s : s, { size: 32 }),
+      yParity: high ? 1 - yParity : yParity,
     }),
   );
 }
 
-async function handleSign(req: IncomingMessage, keyring: Keyring): Promise<Outcome> {
+async function handleSign(
+  req: IncomingMessage,
+  keyring: Keyring,
+  signedPayments: SignedPayments | undefined,
+): Promise<Outcome> {
   let body: unknown;
   try {
     body = JSON.parse(await readBody(req));
@@ -96,7 +118,10 @@ async function handleSign(req: IncomingMessage, keyring: Keyring): Promise<Outco
     return { status: 400, body: { error: 'the body must be a JSON object' } };
   }
 
-  const { kind, chain, curve, address, unsignedTransaction } = body as Record<string, unknown>;
+  const { kind, chain, curve, address, unsignedTransaction, paymentLists } = body as Record<
+    string,
+    unknown
+  >;
   const known = {
     ...(typeof address === 'string' ? { address } : {}),
     ...(typeof chain === 'string' ? { chain } : {}),
@@ -128,6 +153,29 @@ async function handleSign(req: IncomingMessage, keyring: Keyring): Promise<Outco
       return { status: 403, body: { error: 'policy refused', reason: decision.reason }, ...known };
     }
   }
+  const keys = key.entry.policy?.requireSignedPayments;
+  let payment: SignedPaymentsDecision = { kind: 'not-a-payment' };
+  if (keys) {
+    if (!signedPayments) return reject(500, 'requireSignedPayments is set but nothing checks it');
+    payment = await signedPayments.check({
+      curve,
+      unsigned,
+      signer: curve === 'secp256k1' ? key.entry.address.toLowerCase() : key.entry.address,
+      keys: [...keys.values()],
+      multisigKey:
+        key.entry.policy?.allowedSafe !== undefined ||
+        key.entry.policy?.allowedMultisig !== undefined,
+      paymentLists,
+    });
+    if (payment.kind === 'refused') {
+      return { status: 403, body: { error: 'policy refused', reason: payment.reason }, ...known };
+    }
+    if (payment.kind === 'not-yet') return notYet(payment.reason, known);
+    if (payment.kind === 'already-sent') {
+      const { reason, transactionId } = payment;
+      return { status: 409, body: { error: 'already sent', reason, transactionId }, ...known };
+    }
+  }
   // Parsed before signing, so a signed EVM transaction always has a hash to audit.
   let evmTransaction: ReturnType<typeof parseTransaction> | undefined;
   if (curve === 'secp256k1') {
@@ -146,14 +194,26 @@ async function handleSign(req: IncomingMessage, keyring: Keyring): Promise<Outco
     return reject(500, `signing failed: ${errorMessage(cause)}`);
   }
 
-  return {
+  const transactionId = evmTransaction
+    ? evmTransactionHash(evmTransaction, signature)
+    : bs58.encode(signature);
+  const signed: Outcome = {
     status: 200,
     body: { signature: Buffer.from(signature).toString('base64') },
     ...known,
-    transactionId: evmTransaction
-      ? evmTransactionHash(evmTransaction, signature)
-      : bs58.encode(signature),
+    transactionId,
   };
+  if (payment.kind !== 'allowed') return signed;
+  // Written down before it leaves: a signature the record does not know could be paid twice.
+  if (!payment.commit(transactionId)) {
+    return notYet('another transaction for the same payment was signed meanwhile', known);
+  }
+  return { ...signed, paymentLists: payment.lists };
+}
+
+/** ADR-0070: nothing was signed, and asking again later may succeed. */
+function notYet(reason: string, known: Partial<Outcome>): Outcome {
+  return { ...known, status: 409, body: { error: 'not yet', reason } };
 }
 
 const POLICY_ROUTE = /^\/keys\/([^/]+)\/policy$/;
@@ -199,6 +259,12 @@ function handlePolicyRead(rawAddress: string, keyring: Keyring): Outcome {
       ...(policy?.allowSpendingLimit ? { allowSpendingLimit: true } : {}),
       ...(policy?.allowedRecipients
         ? { allowedRecipients: [...policy.allowedRecipients].sort() }
+        : {}),
+      ...(policy?.maxFeePerTransaction === undefined
+        ? {}
+        : { maxFeePerTransaction: policy.maxFeePerTransaction.toString() }),
+      ...(policy?.requireSignedPayments
+        ? { requireSignedPayments: [...policy.requireSignedPayments.keys()].sort() }
         : {}),
     },
     ...known,
@@ -272,6 +338,8 @@ function carriesToken(header: string | undefined, expected: Buffer): boolean {
 export type SignerServerOptions = {
   keyring: Keyring;
   authToken: string;
+  /** ADR-0070: checks the keys with `requireSignedPayments`. Without it they sign nothing. */
+  signedPayments?: SignedPayments | undefined;
   /** Receives one JSON line per request. Defaults to stdout, kept apart from everything else on stderr. */
   audit?: (line: string) => void;
 };
@@ -285,6 +353,7 @@ export type SignerServerOptions = {
 export function createSignerServer({
   keyring,
   authToken,
+  signedPayments,
   audit = (line) => process.stdout.write(`${line}\n`),
 }: SignerServerOptions) {
   if (authToken === '') {
@@ -304,34 +373,35 @@ export function createSignerServer({
     }
     try {
       if (policyRoute) return handlePolicyRead(policyRoute[1] ?? '', keyring);
-      return await handleSign(req, keyring);
+      return await handleSign(req, keyring, signedPayments);
     } catch (cause) {
       return { status: 500, body: { error: `signing failed: ${errorMessage(cause)}` } };
     }
   }
 
   return createServer((req, res) => {
-    void answer(req).then(
-      ({ status, body, address, chain, transactionId, kind, safe, safeNonce }) => {
-        // Audited before answering, so no signature leaves without its line.
-        // A policy refusal's own reason says more than its `error`.
-        const reason = body.reason ?? body.error;
-        const record: AuditRecord = {
-          time: new Date().toISOString(),
-          address,
-          chain,
-          transactionId,
-          kind,
-          safe,
-          safeNonce,
-          decision: decisionFor(status, kind),
-          status,
-          reason: typeof reason === 'string' ? reason : undefined,
-        };
-        audit(JSON.stringify(record));
-        res.writeHead(status, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(body));
-      },
-    );
+    void answer(req).then((outcome) => {
+      const { status, body, address, chain, transactionId, kind, safe, safeNonce, paymentLists } =
+        outcome;
+      // Audited before answering, so no signature leaves without its line.
+      // A policy refusal's own reason says more than its `error`.
+      const reason = body.reason ?? body.error;
+      const record: AuditRecord = {
+        time: new Date().toISOString(),
+        address,
+        chain,
+        transactionId,
+        kind,
+        safe,
+        safeNonce,
+        paymentLists,
+        decision: decisionFor(outcome),
+        status,
+        reason: typeof reason === 'string' ? reason : undefined,
+      };
+      audit(JSON.stringify(record));
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    });
   });
 }
