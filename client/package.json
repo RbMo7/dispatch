@@ -1,0 +1,69 @@
+{
+  "name": "@dispatchxyz/client",
+  "version": "0.1.0",
+  "description": "Reads and transactions for every chain: batched, deduplicated reads, and sends that are tracked until they land or provably cannot. Works with the SDK you already use.",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "packageManager": "pnpm@10.18.1",
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": "./dist/index.js",
+    "./react": "./dist/react.js",
+    "./query": "./dist/query.js",
+    "./node": "./dist/node.js",
+    "./engine": "./dist/engine.js",
+    "./evm": "./dist/chains/evm.js",
+    "./solana": "./dist/chains/solana.js",
+    "./bitcoin": "./dist/chains/bitcoin.js",
+    "./tron": "./dist/chains/tron.js",
+    "./xrpl": "./dist/chains/xrpl.js",
+    "./stellar": "./dist/chains/stellar.js",
+    "./sui": "./dist/chains/sui.js",
+    "./aptos": "./dist/chains/aptos.js",
+    "./near": "./dist/chains/near.js",
+    "./cosmos": "./dist/chains/cosmos.js",
+    "./ton": "./dist/chains/ton.js",
+    "./starknet": "./dist/chains/starknet.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:live": "RUN_LIVE=1 vitest run test/live",
+    "bench": "tsx bench/reads.ts"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.5.1"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@solana/web3.js": "^1.99.0",
+    "@tanstack/react-query": "^5.108.9",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^22.15.29",
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "jsdom": "^30.1.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "viem": "^2.56.9",
+    "vitest": "^3.2.4"
+  }
+}

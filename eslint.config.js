@@ -41,6 +41,7 @@ export default tseslint.config(
       // fixtures with @sqds/multisig, a dependency the verifier itself never has.
       'verifier/fixtures/**',
       'web/dist/**',
+      'client/dist/**',
     ],
   },
 );
