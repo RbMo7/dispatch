@@ -25,7 +25,7 @@ Single-context (`CONTEXT.md` + `docs/adr/` at repo root). See `docs/agents/domai
 
 ## Where things stand
 
-As of 2026-12-23.
+As of 2026-12-25.
 
 - `old-docs/` is a frozen snapshot from the prior product this repo diverged from. Reference only, never current.
 - **Wire format and docs.** `docs/openapi.yaml` pins the `/v1` wire format, and `src/api/openapi.contract.test.ts` drives the real routes through its examples, so a route that drifts from it, or a `/v1` route it lacks, fails CI (ADR-0066). Older ADRs that cite `docs/api.md` mean `docs/openapi.yaml`. The docs site (`docs/`, rendered by `web/`) is written for a developer: Get started, Guides, the REST API reference built from `docs/openapi.yaml`, and Self-hosting. ADRs and `CONTEXT.md` stay in the repo but are not on the site, and the docs build fails on an `ADR-NNNN` reference, an em or en dash, or a filler word in a page. `docs/self-hosting/mainnet.md` is the mainnet checklist.
@@ -77,6 +77,10 @@ The chain engine, through PR #108:
 
 `.scratch/signed-payments/spec.md`; ADR-0070. A key with `requireSignedPayments` in its Signer policy pays only from a list of payments the caller's own system signed, once each, so a compromised engine cannot pay a stranger. The Signer keeps a record (`SIGNER_RECORD`, `node:sqlite`) and reads each chain through its own RPC. `POST /v1/dispatch` takes the list as `signedPayments` in place of `items`. Off by default. Rows 17 and 18 of `scripts/flows/` ran it live, the second as an attacker with the Signer's token, and rows 15 and 16 ran again with the rule on the allowance keys (`FLOWS_SIGNED_ALLOWANCE=1`).
 
+### Planned, not built
+
+- Paying for x402 APIs: `.scratch/x402-purchases/spec.md`; ADR-0071. A key signs an x402 purchase only for a seller on a list the caller's own system signed, within that list's caps. USDC on Base first.
+
 ### Unproven
 
 - Signed payments on Base Sepolia itself: rows 16 to 18 ran on a local fork for Base.
@@ -91,6 +95,6 @@ The chain engine, through PR #108:
 
 Every open issue carries one status label (see above).
 
-- `in-review`: #188 to #191 (four small console fixes, PRs #192 to #195). #198 (signed payments).
+- `in-review`: #188 to #191 (four small console fixes, PRs #192 to #195).
 - `blocked`: #175 (the Safe executor key, the foreign-nonce record write, duplicate warnings).
 - `waiting`: #61 (needs operator AWS keys), #91 (a human checks that the Squads app shows a batch's contents), #96 (human checks before mainnet: Squads app labels and rent collector, Safe plan quotas, delegate removal, self-hosting).
