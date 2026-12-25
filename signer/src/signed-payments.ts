@@ -2,14 +2,10 @@ import type { KeyObject } from 'node:crypto';
 
 import type { Curve } from './backends/key-backend.js';
 import type { EvmReader, SolanaReader } from './chain-reader.js';
-import {
-  checkListTime,
-  readPaymentList,
-  type ListedPayment,
-  type PaymentList,
-} from './payment-list.js';
+import { readPaymentList, type ListedPayment, type PaymentList } from './payment-list.js';
 import type { PaymentRecord, PaymentRef, SignedTransaction } from './payment-record.js';
 import { comparePayments, decodePayments, type DecodedPayments } from './payments.js';
+import { checkListTime } from './signed-list.js';
 
 /** What the engine sends with a transaction: the lists its payments come from, and which of each it pays. */
 export type ListUse = { list: string; items: number[] };

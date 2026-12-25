@@ -11,13 +11,13 @@ import {
 import type { Curve } from './backends/key-backend.js';
 import { decodeTransaction, type TransactionEffects } from './effects.js';
 import { maxNetworkFee } from './fee.js';
-import { parseListKey } from './payment-list.js';
 import {
   decodeExecTransaction,
   EXEC_TRANSACTION_SELECTOR,
   type SafeCall,
   type SafeTransaction,
 } from './safe-transaction.js';
+import { parseListKey } from './signed-list.js';
 import { checkMultisigMessage } from './squads.js';
 
 /**
@@ -52,6 +52,12 @@ export type Policy = {
    * multisig still proposes without one: its Approvers decide on those.
    */
   requireSignedPayments?: ReadonlyMap<string, KeyObject>;
+  /**
+   * EVM, ADR-0071: this key may also sign x402 purchases, from the sellers on
+   * a list signed by one of these keys and within its caps. Without it the key
+   * signs no purchase at all.
+   */
+  allowSignedSellers?: ReadonlyMap<string, KeyObject>;
 };
 
 /** MultiSendCallOnly per Safe version (spike #79): 1.4.1, then 1.3.0 eip155 and canonical. */
@@ -77,6 +83,7 @@ const POLICY_KEYS = [
   'allowedRecipients',
   'maxFeePerTransaction',
   'requireSignedPayments',
+  'allowSignedSellers',
 ];
 
 /** EVM addresses lowercase, as the decoder reports them; a Solana address must be 32 bytes of base58. */
@@ -99,6 +106,29 @@ function parseAmount(value: unknown): bigint | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Parses a rule that names whose signed lists count, adding to `problems` what is wrong with it. */
+function parseListKeys(
+  rule: string,
+  value: unknown,
+  problems: string[],
+): ReadonlyMap<string, KeyObject> {
+  const keys = new Map<string, KeyObject>();
+  if (!Array.isArray(value) || value.length === 0) {
+    problems.push(`policy.${rule} must be a non-empty array of public keys`);
+    return keys;
+  }
+  for (const text of value as unknown[]) {
+    const key = parseListKey(text);
+    if (key) keys.set(text as string, key);
+    else {
+      problems.push(
+        `policy.${rule} has a bad key ${JSON.stringify(text)}: it must be the base64 of an Ed25519 public key, as openssl prints it between the BEGIN and END lines`,
+      );
+    }
+  }
+  return keys;
 }
 
 /**
@@ -128,6 +158,7 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     allowedRecipients,
     maxFeePerTransaction,
     requireSignedPayments,
+    allowSignedSellers,
   } = raw;
 
   if (chainIds !== undefined) {
@@ -281,25 +312,30 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
   }
 
   if (requireSignedPayments !== undefined) {
-    if (!Array.isArray(requireSignedPayments) || requireSignedPayments.length === 0) {
-      problems.push('policy.requireSignedPayments must be a non-empty array of public keys');
-    } else {
-      const keys = new Map<string, KeyObject>();
-      for (const value of requireSignedPayments as unknown[]) {
-        const key = parseListKey(value);
-        if (key) keys.set(value as string, key);
-        else {
-          problems.push(
-            `policy.requireSignedPayments has a bad key ${JSON.stringify(value)}: it must be the base64 of an Ed25519 public key, as openssl prints it between the BEGIN and END lines`,
-          );
-        }
-      }
-      policy.requireSignedPayments = keys;
-      // Without a cap, an engine that can pay no stranger could still burn the balance on fees.
-      if (maxFeePerTransaction === undefined) {
-        problems.push('policy.requireSignedPayments requires policy.maxFeePerTransaction');
-      }
+    policy.requireSignedPayments = parseListKeys(
+      'requireSignedPayments',
+      requireSignedPayments,
+      problems,
+    );
+    // Without a cap, an engine that can pay no stranger could still burn the balance on fees.
+    if (maxFeePerTransaction === undefined) {
+      problems.push('policy.requireSignedPayments requires policy.maxFeePerTransaction');
     }
+  }
+
+  if (allowSignedSellers !== undefined) {
+    if (curve !== 'secp256k1') {
+      problems.push('policy.allowSignedSellers applies only to secp256k1 (EVM) addresses');
+    }
+    // Otherwise an engine that can buy from no stranger could still send one an ordinary transfer.
+    if (requireSignedPayments === undefined) {
+      problems.push('policy.allowSignedSellers requires policy.requireSignedPayments');
+    }
+    // The money is in the Safe, and an authorization spends this key's own balance.
+    if (allowedSafe !== undefined) {
+      problems.push('policy.allowSignedSellers cannot be combined with policy.allowedSafe');
+    }
+    policy.allowSignedSellers = parseListKeys('allowSignedSellers', allowSignedSellers, problems);
   }
 
   return problems.length > 0 ? problems : policy;
