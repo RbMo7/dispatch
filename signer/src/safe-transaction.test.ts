@@ -5,7 +5,11 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { describe, expect, it } from 'vitest';
 
 import { signWith } from './backends/raw-key.js';
-import { parseSafeTransaction, safeSignature, safeTransactionDigest } from './safe-transaction.js';
+import {
+  parseSafeTransaction,
+  typedDataSignature,
+  safeTransactionDigest,
+} from './safe-transaction.js';
 import vectors from './safe-vectors.json' with { type: 'json' };
 
 /** Safe 1.4.1+L2 and 1.3.0 transactions from the #79 spike, each hash confirmed by viem, the Safe SDK and the contract's own `getTransactionHash`. */
@@ -31,13 +35,13 @@ describe('safeTransactionDigest', () => {
   });
 });
 
-describe('safeSignature', () => {
+describe('typedDataSignature', () => {
   const key = randomBytes(32);
   const account = privateKeyToAccount(toHex(key));
   const digest = Uint8Array.from(randomBytes(32));
 
   it('turns the backend’s recovery bit into a v of 27 or 28 that recovers to the key', async () => {
-    const signed = safeSignature(signWith('secp256k1', key, digest));
+    const signed = typedDataSignature(signWith('secp256k1', key, digest));
 
     expect(signed).toHaveLength(65);
     expect([27, 28]).toContain(signed[64]);
@@ -47,8 +51,8 @@ describe('safeSignature', () => {
   });
 
   it('refuses a signature that is not r || s || a recovery bit', () => {
-    expect(() => safeSignature(new Uint8Array(64))).toThrow(/recovery bit/);
-    expect(() => safeSignature(Uint8Array.from([...new Uint8Array(64), 27]))).toThrow(
+    expect(() => typedDataSignature(new Uint8Array(64))).toThrow(/recovery bit/);
+    expect(() => typedDataSignature(Uint8Array.from([...new Uint8Array(64), 27]))).toThrow(
       /recovery bit/,
     );
   });

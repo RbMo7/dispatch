@@ -2,12 +2,18 @@ import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage } from 'node:http';
 
 import bs58 from 'bs58';
-import { keccak256, parseTransaction, serializeTransaction, toHex } from 'viem';
+import { keccak256, parseTransaction, serializeTransaction, toHex, type Address } from 'viem';
 
 import { CURVES, type Curve, type KeyBackend } from './backends/key-backend.js';
 import { lookupKey, type AddressEntry } from './config.js';
 import { evaluatePolicy, evaluateSafeTransactionPolicy } from './policy.js';
-import { parseSafeTransaction, safeSignature, safeTransactionDigest } from './safe-transaction.js';
+import { parsePurchase, type Purchase } from './purchase.js';
+import type { Purchases } from './purchases.js';
+import {
+  parseSafeTransaction,
+  safeTransactionDigest,
+  typedDataSignature,
+} from './safe-transaction.js';
 import type { SignedPayments, SignedPaymentsDecision } from './signed-payments.js';
 
 /** A configured address with the backend holding its key. */
@@ -26,16 +32,31 @@ export type Keyring = ReadonlyMap<string, KeyringEntry>;
 export type AuditDecision =
   'signed' | 'read' | 'refused' | 'not-yet' | 'already-sent' | 'rejected' | 'failed';
 
+type RequestKind = 'safeTransaction' | 'purchase' | 'policy-read';
+
+/** `sellerList` is the id of the list it was signed from, once signed. */
+type AuditedPurchase = {
+  id: string;
+  network: string;
+  payTo: string;
+  asset: string;
+  amount: string;
+  sellerList?: string;
+};
+
 export type AuditRecord = {
   time: string;
   address?: string | undefined;
   chain?: string | undefined;
   /** The id the chain will know the signed transaction by: its EVM hash, or its Solana signature. */
   transactionId?: string | undefined;
-  /** Present only on a Safe transaction request (ADR-0052), with the Safe and the nonce the request named. */
-  kind?: 'safeTransaction' | 'policy-read' | undefined;
+  /** Absent on a transaction. */
+  kind?: RequestKind | undefined;
+  /** Only on a Safe transaction request (ADR-0052): the Safe and the nonce it named. */
   safe?: string | undefined;
   safeNonce?: string | undefined;
+  /** Only on a purchase request (ADR-0071). There is no `transactionId`: the seller's side makes the transaction. */
+  purchase?: AuditedPurchase | undefined;
   /** ADR-0070: the payment lists it paid from, and which payments of each. */
   paymentLists?: { id: string; items: number[] }[] | undefined;
   decision: AuditDecision;
@@ -57,9 +78,10 @@ type Outcome = {
   address?: string;
   chain?: string;
   transactionId?: string;
-  kind?: 'safeTransaction' | 'policy-read';
+  kind?: RequestKind;
   safe?: string;
   safeNonce?: string;
+  purchase?: AuditedPurchase;
   paymentLists?: { id: string; items: number[] }[];
 };
 
@@ -105,8 +127,7 @@ function evmTransactionHash(
 
 async function handleSign(
   req: IncomingMessage,
-  keyring: Keyring,
-  signedPayments: SignedPayments | undefined,
+  { keyring, signedPayments, purchases }: SignerServerOptions,
 ): Promise<Outcome> {
   let body: unknown;
   try {
@@ -134,6 +155,8 @@ async function handleSign(
 
   if (kind === 'safeTransaction')
     return handleSafeTransaction(body as Record<string, unknown>, keyring);
+  if (kind === 'purchase')
+    return handlePurchase(body as Record<string, unknown>, keyring, purchases);
   if (kind !== undefined) return reject(400, `unsupported kind: ${JSON.stringify(kind)}`);
 
   if (!isCurve(curve)) return reject(400, `unsupported curve: ${String(curve)}`);
@@ -266,6 +289,9 @@ function handlePolicyRead(rawAddress: string, keyring: Keyring): Outcome {
       ...(policy?.requireSignedPayments
         ? { requireSignedPayments: [...policy.requireSignedPayments.keys()].sort() }
         : {}),
+      ...(policy?.allowSignedSellers
+        ? { allowSignedSellers: [...policy.allowSignedSellers.keys()].sort() }
+        : {}),
     },
     ...known,
   };
@@ -317,7 +343,7 @@ async function handleSafeTransaction(
   let signature: Uint8Array;
   try {
     // The same digest primitive as an EVM transaction; only `v` differs.
-    signature = safeSignature(await key.backend.sign(curve, key.entry.keyRef, digest));
+    signature = typedDataSignature(await key.backend.sign(curve, key.entry.keyRef, digest));
   } catch (cause) {
     return reject(500, `signing failed: ${errorMessage(cause)}`);
   }
@@ -327,6 +353,82 @@ async function handleSafeTransaction(
     ...known,
     transactionId: toHex(digest),
   };
+}
+
+/**
+ * ADR-0071: an x402 purchase, signed as the EIP-3009 authorization the token
+ * contract checks. The Signer builds it from the fields, so the payer, the
+ * nonce and the token's domain are never the caller's to choose.
+ */
+async function handlePurchase(
+  body: Record<string, unknown>,
+  keyring: Keyring,
+  purchases: Purchases | undefined,
+): Promise<Outcome> {
+  const { chain, curve, address } = body;
+  const purchase = parsePurchase(body.purchase);
+  const known: Partial<Outcome> = {
+    kind: 'purchase',
+    ...(typeof address === 'string' ? { address } : {}),
+    ...(typeof chain === 'string' ? { chain } : {}),
+    ...(typeof purchase === 'object' ? { purchase: audited(purchase) } : {}),
+  };
+  const reject = (status: number, error: string): Outcome => ({
+    ...known,
+    status,
+    body: { error },
+  });
+  const refuse = (reason: string): Outcome => ({
+    ...known,
+    status: 403,
+    body: { error: 'policy refused', reason },
+  });
+
+  if (curve !== 'secp256k1') {
+    return reject(400, `a purchase is signed on secp256k1, not ${String(curve)}`);
+  }
+  if (typeof address !== 'string') return reject(400, 'address is required');
+  if (typeof purchase === 'string') return reject(400, purchase);
+
+  const key = keyring.get(lookupKey(curve, address));
+  if (!key || key.entry.curve !== curve) {
+    return reject(404, `no key for address ${address} on curve ${curve}`);
+  }
+  const { policy } = key.entry;
+  // Unlike other requests, a key with no policy refuses this one: only a list says who may be paid.
+  if (!policy?.allowSignedSellers) {
+    return refuse('the key has no allowSignedSellers in its policy, so it signs no purchases');
+  }
+  if (!purchases) return reject(500, 'allowSignedSellers is set but nothing checks it');
+  const decision = purchases.check(
+    purchase,
+    key.entry.address as Address,
+    policy,
+    policy.allowSignedSellers,
+  );
+  if (!decision.ok) return refuse(decision.reason);
+
+  let signature: Uint8Array;
+  try {
+    signature = typedDataSignature(
+      await key.backend.sign(curve, key.entry.keyRef, decision.digest),
+    );
+  } catch (cause) {
+    return reject(500, `signing failed: ${errorMessage(cause)}`);
+  }
+  // Written down before it leaves: a signature the record does not know would not count against the caps.
+  const raced = decision.commit();
+  if (raced !== undefined) return refuse(raced);
+  return {
+    ...known,
+    status: 200,
+    body: { signature: Buffer.from(signature).toString('base64') },
+    purchase: { ...audited(purchase), sellerList: decision.sellerListId },
+  };
+}
+
+function audited({ id, network, payTo, asset, amount }: Purchase): AuditedPurchase {
+  return { id, network, payTo, asset, amount: amount.toString() };
 }
 
 /** Constant-time, so a wrong token's response time says nothing about how much of it matched. */
@@ -340,6 +442,8 @@ export type SignerServerOptions = {
   authToken: string;
   /** ADR-0070: checks the keys with `requireSignedPayments`. Without it they sign nothing. */
   signedPayments?: SignedPayments | undefined;
+  /** ADR-0071: checks the keys with `allowSignedSellers`. Without it they sign no purchase. */
+  purchases?: Purchases | undefined;
   /** Receives one JSON line per request. Defaults to stdout, kept apart from everything else on stderr. */
   audit?: (line: string) => void;
 };
@@ -350,12 +454,8 @@ export type SignerServerOptions = {
  * construct without a token, so the Signer can't start open to anything
  * that reaches it.
  */
-export function createSignerServer({
-  keyring,
-  authToken,
-  signedPayments,
-  audit = (line) => process.stdout.write(`${line}\n`),
-}: SignerServerOptions) {
+export function createSignerServer(options: SignerServerOptions) {
+  const { keyring, authToken, audit = (line) => process.stdout.write(`${line}\n`) } = options;
   if (authToken === '') {
     throw new Error(
       'SIGNER_AUTH_TOKEN is required: the Signer refuses to start without a bearer token (ADR-0046)',
@@ -373,7 +473,7 @@ export function createSignerServer({
     }
     try {
       if (policyRoute) return handlePolicyRead(policyRoute[1] ?? '', keyring);
-      return await handleSign(req, keyring, signedPayments);
+      return await handleSign(req, options);
     } catch (cause) {
       return { status: 500, body: { error: `signing failed: ${errorMessage(cause)}` } };
     }
@@ -381,8 +481,8 @@ export function createSignerServer({
 
   return createServer((req, res) => {
     void answer(req).then((outcome) => {
-      const { status, body, address, chain, transactionId, kind, safe, safeNonce, paymentLists } =
-        outcome;
+      const { status, body, address, chain, transactionId, kind } = outcome;
+      const { safe, safeNonce, paymentLists, purchase } = outcome;
       // Audited before answering, so no signature leaves without its line.
       // A policy refusal's own reason says more than its `error`.
       const reason = body.reason ?? body.error;
@@ -395,6 +495,7 @@ export function createSignerServer({
         safe,
         safeNonce,
         paymentLists,
+        purchase,
         decision: decisionFor(outcome),
         status,
         reason: typeof reason === 'string' ? reason : undefined,
