@@ -49,13 +49,13 @@ Branch on `code` when the body has one of the [error codes](#error-codes) below.
 | --- | --- |
 | `200` | Read, cancelled, released, or a Flag Rule edited or deleted. |
 | `201` | A Flag Rule is created. |
-| `202` | The Dispatch is stored, or an existing one is returned for its `Idempotency-Key`. |
+| `202` | The Dispatch is stored, or an existing one is returned because the same request was sent again with the same `Idempotency-Key`. |
 | `400` | The request is invalid. Nothing was stored, and the `Idempotency-Key` is not used up. |
 | `401` | The `Authorization` header is missing, or its token is neither the engine's `AUTH_TOKEN` nor its `OPERATOR_TOKEN`. |
 | `403` | The route needs the [operator token](./authentication.md#the-operator-token), and the request sent `AUTH_TOKEN`, or the engine has no `OPERATOR_TOKEN`. |
 | `404` | No Dispatch, Flag Rule, Known Asset or contract registration has this id. An id that is not a UUID gets the same answer. |
-| `409` | Too late to cancel: the worker already claimed the Dispatch (`ALREADY_CLAIMED`). Or nothing to release (`NOT_HELD`), or an edit to a deleted Flag Rule (`RULE_DELETED`). For a Known Asset: the address or the symbol is taken (`ASSET_EXISTS`, `SYMBOL_TAKEN`), or the asset comes from the configuration (`CONFIG_ASSET`). For a contract: an enabled registration already has the address (`CONTRACT_EXISTS`). |
-| `503` | Adding or previewing a Known Asset: the chain could not be read (`RPC_UNAVAILABLE`). |
+| `409` | The `Idempotency-Key` already created a Dispatch from a different request (`IDEMPOTENCY_KEY_REUSED`). Or too late to cancel: the worker already claimed the Dispatch (`ALREADY_CLAIMED`). Or nothing to release (`NOT_HELD`), or an edit to a deleted Flag Rule (`RULE_DELETED`). For a Known Asset: the address or the symbol is taken (`ASSET_EXISTS`, `SYMBOL_TAKEN`), or the asset comes from the configuration (`CONFIG_ASSET`). For a contract: an enabled registration already has the address (`CONTRACT_EXISTS`). |
+| `503` | Adding or previewing a Known Asset: the chain could not be read (`RPC_UNAVAILABLE`). On `GET /ready`: the API's database does not answer. |
 | `413` | The body is over 1 MiB. |
 
 ## Error codes
@@ -74,6 +74,7 @@ Branch on `code` when the body has one of the [error codes](#error-codes) below.
 | `SENDER_REQUIRED` | `400` | A Managed Dispatch names no `sender` on a chain whose senders file names no default. | Name the Sender with `sender`. |
 | `SIGNED_PAYMENTS_REQUIRED` | `400` | The Sender pays only from a list your own system signed, and the request has `items`. | [Sign the payments](./guides/signed-payments.md) and send them as `signedPayments`. |
 | `INVALID_SIGNED_PAYMENTS` | `400` | The `signedPayments` list cannot be used: it is malformed, expired, for another Sender or network, has another id than the `Idempotency-Key`, or is not signed by a key the Signer accepts. | Read `message`, fix the list and sign it again. |
+| `IDEMPOTENCY_KEY_REUSED` | `409` | You sent a different request with an `Idempotency-Key` that already created a Dispatch. Nothing new was created. `message` names that Dispatch. | Read the Dispatch it names. If yours is a new payment, send it with a new key. |
 | `ALREADY_SENT` | An item, `abandoned` | Signed payments only. The chain already has a transaction for this payment, one the engine had lost track of, for example after a restored database backup. `message` names it. | Look the transaction up on the chain. If it paid, you are done. If it reverted, sign the payment again under a new id. |
 | `NONCE_ALREADY_USED` | An item, `failed` | Base only. Another sender keeps using the Sender's wallet: each time the engine sent the payment, its nonce had already been used by someone else, and the engine sent it again at a fresh nonce, 3 times. Nothing was paid. A single taken nonce is not an error: the engine sends the payment again by itself, and the item's timeline shows it. | Stop whatever else sends from the Sender, or give this engine a Sender of its own, then send again. One engine per Sender. |
 | `APPROVAL_REJECTED` | An item, `failed` | Multisig only. The Approvers rejected or cancelled the Proposal before its deadline, or it went stale. A Safe whose nonce was taken by a different transaction counts as rejected. It is definite: `transactionHash` is `null` and nothing was paid. | Send it again only if the Approvers want it. |

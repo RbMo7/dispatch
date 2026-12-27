@@ -131,6 +131,8 @@ curl -s -X POST "$DISPATCH_URL/v1/dispatch" \
 
 The engine reads the list first, and answers a mistake in it with a `400` and the code `INVALID_SIGNED_PAYMENTS`. That check is there to help you. The one that protects the money is the Signer's, which repeats all of it before it signs.
 
+If your request times out, send it again with the same id. You can send the same token, or sign the same payments again: either way the engine answers with the Dispatch it already created. Different payments under an id that is already used are refused with `409` and `IDEMPOTENCY_KEY_REUSED`.
+
 A plain request with `items` for this Sender is a `400` with `SIGNED_PAYMENTS_REQUIRED`. The API learns which Senders need a list from the worker, every five minutes. Until then it accepts the plain request, and its items fail with `SIGNER_REFUSED`.
 
 ## 4. Follow it

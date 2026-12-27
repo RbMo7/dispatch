@@ -43,7 +43,7 @@ Using the keystore passphrase in SIGNER_KEYSTORE_PASSPHRASE.
   Created the Solana key "solana-sender": BsUyBiprX3qwgDWV4pxrNEUL8m1eodBtYUbpYGiV9Exn
 - Wrote signer/local/signer.config.json (mode 0600)
 - Wrote .env (mode 0600)
-Generated AUTH_TOKEN, OPERATOR_TOKEN and SIGNER_AUTH_TOKEN into .env. They are not shown here; read them from the file.
+Generated AUTH_TOKEN, OPERATOR_TOKEN, SIGNER_AUTH_TOKEN and POSTGRES_PASSWORD into .env. They are not shown here; read them from the file.
 
 Before you rely on it
   Each key has a default policy (its chain and, for a multisig, its pin). Tighten it:
@@ -61,7 +61,7 @@ Start the services later with
 `init` writes two files, each mode 0600, and backs up the old one first:
 
 - `signer/local/signer.config.json`, the Signer's config. Each key gets a default policy: its chain, and for a Multisig Sender its pin. Tighten it before real funds, as [Write a policy for every address](./signer.md#4-write-a-policy-for-every-address) describes.
-- `.env`, the engine's settings. `init` changes only the lines it sets and keeps every other line. It generates `AUTH_TOKEN`, `OPERATOR_TOKEN` and `SIGNER_AUTH_TOKEN`, and never prints them.
+- `.env`, the engine's settings. `init` changes only the lines it sets and keeps every other line. It generates `AUTH_TOKEN`, `OPERATOR_TOKEN` and `SIGNER_AUTH_TOKEN`, and never prints them. For Compose's Postgres it also generates `POSTGRES_PASSWORD`, unless that database already has data: Postgres takes its password only when it is first created.
 
 ## 2. Start the services
 
@@ -132,7 +132,7 @@ To pay from more than one Sender on a chain, such as a hot wallet beside a multi
 
 ## Run without init
 
-You can write the configuration yourself instead. Copy `.env.example` to `.env` and set `AUTH_TOKEN`, `OPERATOR_TOKEN`, `ENABLED_CHAINS`, and each enabled chain's RPC URL and Sender address. [Configuration](./configuration.md) lists every variable, and [Set up a Signer](./signer.md) writes the Signer's config.
+You can write the configuration yourself instead. Copy `.env.example` to `.env` and set `AUTH_TOKEN`, `OPERATOR_TOKEN`, `SIGNER_AUTH_TOKEN`, `ENABLED_CHAINS`, and each enabled chain's RPC URL and Sender address. The API does not start without an `AUTH_TOKEN`, nor the Signer without a `SIGNER_AUTH_TOKEN`. Make each with `openssl rand -hex 32`. For Compose's Postgres, set `POSTGRES_PASSWORD` before its first start, and put the same password in `DATABASE_URL`. [Configuration](./configuration.md) lists every variable, and [Set up a Signer](./signer.md) writes the Signer's config.
 
 ### With Docker Compose
 
@@ -145,12 +145,26 @@ Migrations run from the host. Compose builds one image for the API and the worke
 
 | Service | Port | What Compose sets |
 | --- | --- | --- |
-| `postgres` | 5432 | Postgres 16, with the user, password and database all named `dispatch` |
+| `postgres` | 5432, this machine only | Postgres 16, with the user and database named `dispatch`, and the password in `POSTGRES_PASSWORD`, or `dispatch` when that is empty |
 | `api` | 8420 | `DATABASE_URL`, and empty `SIGNER_URL` and `SIGNER_AUTH_TOKEN`: the API never calls the Signer. `config/` mounted read-only at `/app/config` |
 | `worker` | none | `DATABASE_URL`, `SIGNER_URL=http://signer:8421`, and the shared Signer token. `config/` mounted read-only at `/app/config` |
-| `signer` | 8421 | The config `init` wrote, or else the committed development keys, and the shared Signer token |
+| `signer` | 8421, this machine only | The config `init` wrote, or else the committed development keys, and the shared Signer token |
 
 Compose passes `.env` to the API and the worker, and wires the database and Signer addresses itself. A senders file they read goes in `config/`, with `SENDERS_FILE=config/senders.json` in `.env`. Without `SIGNER_CONFIG` in `.env`, the Signer uses the committed development keys in `signer/keys.dev.json`. They are for development only. Replace them in any real deployment.
+
+The Postgres and Signer ports are published on `127.0.0.1`, so `pnpm db:migrate` and `pnpm dispatch doctor` reach them from the same machine and nothing else does. The API's port is published on every interface.
+
+#### Change the Postgres password
+
+Postgres takes `POSTGRES_PASSWORD` only when it creates its volume. To change the password of a database that already has data, change it in Postgres first. This makes a new one, which holds only letters and digits because it goes into a URL, sets it and prints it once:
+
+```sh
+NEW_PASSWORD=$(openssl rand -hex 32)
+echo "ALTER ROLE dispatch PASSWORD '$NEW_PASSWORD'" | docker compose exec -T postgres psql -U dispatch
+echo "$NEW_PASSWORD"
+```
+
+Then put it in `.env`, as `POSTGRES_PASSWORD` and in `DATABASE_URL`, and start the services again with `docker compose up -d`.
 
 ### From source
 
@@ -160,10 +174,10 @@ You need a Postgres 16.
 docker compose up -d postgres
 pnpm db:migrate
 pnpm --dir signer install
-SIGNER_AUTH_TOKEN=dev-only-signer-token pnpm --dir signer dev
+SIGNER_AUTH_TOKEN=<the one in .env> pnpm --dir signer dev
 ```
 
-`pnpm --dir signer dev` starts the Signer with the development keys. Set the same `SIGNER_AUTH_TOKEN` in `.env`, then start the API and the worker, each in its own terminal:
+`pnpm --dir signer dev` starts the Signer with the development keys. It takes the same `SIGNER_AUTH_TOKEN` as the worker. Then start the API and the worker, each in its own terminal:
 
 ```sh
 pnpm dev:api
@@ -191,7 +205,7 @@ curl -s "$DISPATCH_URL/health"
 { "status": "ok" }
 ```
 
-`GET /health` answers while the API process runs. It does not check the database, the worker, the Signer or any RPC. `pnpm dispatch doctor` checks those, and the worker logs `worker started` with the chains and Senders it serves.
+`GET /health` answers while the API process runs, and checks nothing else. `GET /ready` answers `200` when the API can also reach its database, and `503` when it cannot: point a load balancer at that one. Neither needs a token, and neither checks the worker, the Signer or any RPC. `pnpm dispatch doctor` checks those, and the worker logs `worker started` with the chains and Senders it serves.
 
 ## Where things run in production
 
@@ -200,5 +214,6 @@ curl -s "$DISPATCH_URL/health"
 - Run one engine per Sender. Never point two engines at the same Sender key, and never send from a Sender's address with anything else, such as a wallet app or a script, while the engine runs. Two senders that share a key use the same Base nonces, and each fails the other's transactions with `NONCE_ALREADY_USED`. To split work, such as payroll and refunds, give one engine several [named Senders](../guides/multiple-senders.md), each with its own key.
 - Put the Signer on a private network that only the worker can reach. The API needs no Signer settings. [Set up a Signer](./signer.md#6-place-the-signer-on-a-private-network) has the details.
 - Serve the API, the console and the docs over TLS, through a proxy in front of port 8420.
+- Keep Postgres on a private network that only the API and the worker can reach, with a password of its own. Anyone who can write to it can queue payments without the API token.
 - Run `pnpm dispatch doctor` in your deploy, and stop when it exits `1`.
 - Run a separate engine, with its own database, Signer and keys, for each network: one for testnet and one for mainnet.

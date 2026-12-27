@@ -10,6 +10,7 @@ The API and the worker read the same settings and load the same chains, so both 
 
 | Message | Cause | Fix |
 | --- | --- | --- |
+| `AUTH_TOKEN is not set …` or `AUTH_TOKEN is "dev-secret" …` | The API only. It accepts no missing token and none that was published in an example | Set `AUTH_TOKEN` to the output of `openssl rand -hex 32` |
 | `ENABLED_CHAINS names an unknown chain: "ethereum" …` | A typo, or a chain that is not built | Use `base`, `solana`, or both, comma-separated |
 | `not a well-formed EVM address:` with nothing after it | `base` is enabled but `BASE_SENDER_ADDRESS` is empty | Set the Sender address, or `BASE_SAFE_EXECUTOR_ADDRESS` in Safe mode |
 | `BaseChainHandler configured for chain ID 8453 but https://sepolia.base.org answered eth_chainId 84532 …` | `BASE_CHAIN_ID` and `BASE_RPC_URL` point at different networks | Set `BASE_CHAIN_ID=84532` for Sepolia or `8453` for mainnet, matching the RPC |
@@ -34,6 +35,7 @@ It prints `signer refused to start:` and the problem, then exits with code 1. [R
 | `400 { "error": "items[0]: amount must be a non-negative integer string" }` | A decimal amount such as `"12.5"` | Send the amount in the asset's smallest unit: `"12500000"` for 12.5 USDC |
 | `413` with `FST_ERR_CTP_BODY_TOO_LARGE` | The body is over 1 MiB, about 9,000 payment items | Split the run into several Dispatches |
 | `404 { "error": "not found" }` | No Dispatch has this id | Check the id, and that you are asking the same engine |
+| `409` with `IDEMPOTENCY_KEY_REUSED` | A different request was sent earlier with the same `Idempotency-Key` | Read the Dispatch the message names. If yours is a new payment, send it with a new key |
 | `409` with `ALREADY_CLAIMED` | Cancel came after the worker claimed the Dispatch | Nothing to do: it is being sent. See [Cancel a Dispatch](../guides/cancel.md). |
 
 [Errors](../errors.md) lists every code, and [Create a Dispatch](../openapi.yaml#create-a-dispatch) shows each `400` with its real message.
@@ -42,7 +44,7 @@ It prints `signer refused to start:` and the problem, then exits with code 1. [R
 
 Nothing has claimed it. The worker is not running, is pointed at a different database, or does not serve the chain. Check that the worker is up, that its `DATABASE_URL` matches the API's, and that the chain is in its `ENABLED_CHAINS`. The worker logs `worker started` with its chains when it starts, and `claimed queued dispatches` each time it picks work up.
 
-Every chain with transactions in flight must stay in `ENABLED_CHAINS`. Removing a chain while one of its transactions is `PENDING` stops confirmation tracking for every chain until issue #57 is fixed.
+Every chain with transactions in flight should stay in `ENABLED_CHAINS`. When you remove one, its queued and pending work waits, the worker logs `work is waiting on a chain that is not enabled`, and it resumes once the chain is enabled again.
 
 For a Multisig Sender, `queued` also means waiting for a Proposal. On Base it waits behind an earlier Proposal on the same Safe ([below](#multisig-sender)).
 

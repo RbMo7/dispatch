@@ -79,9 +79,11 @@ paths:
         carries a chain result: the engine has not checked a balance, signed anything or touched the
         chain yet. Poll [Get a Dispatch](#get-a-dispatch) for the outcome.
 
-        Sending the same `Idempotency-Key` again returns the Dispatch that key already created, in its
-        current state, with `202`. Nothing new is created and nothing is paid twice. A request that
-        fails with `400` stores nothing and does not use up its key.
+        Sending the same request again with the same `Idempotency-Key` returns the Dispatch that key
+        already created, in its current state, with `202`. Nothing new is created and nothing is paid
+        twice. A different request with a key that is already used is refused with `409` and
+        `IDEMPOTENCY_KEY_REUSED`, and nothing is created. A request that fails with `400` stores nothing
+        and does not use up its key.
 
         A Managed Dispatch that matches an enabled [Flag Rule](./openapi.yaml#list-flag-rules) on its chain is
         stored whole as `held`, and the `202` says so. Nothing is signed, proposed or sent until an
@@ -232,6 +234,15 @@ paths:
                       recipient: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
                       asset: USDC
                       amount: '12500000'
+              keyReused:
+                summary: Another payment, with a key that is already used
+                value:
+                  chain: base
+                  items:
+                    - type: payment
+                      recipient: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                      asset: USDC
+                      amount: '9000000'
               payFromTreasury:
                 summary: Pay from a named Sender
                 value:
@@ -487,6 +498,18 @@ paths:
                     error: 'a relay dispatch has no Sender: it arrives already signed by its own wallet, so it takes no sender'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The `Idempotency-Key` already created a Dispatch from a different request. Nothing was created. If this is a new payment, send it with a new key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                keyReused:
+                  summary: Another payment, with a key that is already used
+                  value:
+                    code: IDEMPOTENCY_KEY_REUSED
+                    message: 'the Idempotency-Key "refund-7731" already created the Dispatch ecf5aff7-d3ce-4c72-92ed-06f910c7b5f2 from a different request, so nothing new was created. If this is a new payment, send it with a new key'
         '413':
           description: The body is over 1 MiB. A Dispatch of about 9,000 payment items fits; split a larger run into several Dispatches.
           content:
@@ -2921,8 +2944,9 @@ paths:
       operationId: getHealth
       summary: Check the API is up
       description: |
-        Answers `200` while the API process is running. It needs no token and reads nothing else: it
-        does not check the database, the worker, the Signer or any RPC.
+        Answers `200` while the API process is running. It needs no token and reads nothing else: use
+        it to decide whether to restart the process, and [Check the API can answer](#check-the-api-can-answer)
+        to decide whether to send it requests.
       security: []
       responses:
         '200':
@@ -2939,6 +2963,42 @@ paths:
                 up:
                   summary: Running
                   value: { status: ok }
+
+  /ready:
+    get:
+      tags: [Health]
+      operationId: getReady
+      summary: Check the API can answer
+      description: |
+        Answers `200` when the API can reach its database, and `503` when the database does not answer
+        within two seconds. It needs no token. It does not check the worker, the Signer or any RPC:
+        `pnpm dispatch doctor` does.
+      security: []
+      responses:
+        '200':
+          description: The API can reach its database.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status]
+                properties:
+                  status: { const: ready }
+              examples:
+                ready:
+                  summary: Ready
+                  value: { status: ready }
+        '503':
+          description: The database does not answer, so every `/v1` route would fail.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlainError'
+              examples:
+                databaseDown:
+                  summary: The database does not answer
+                  value: { error: the database does not answer }
 
 components:
   securitySchemes:
@@ -2981,6 +3041,7 @@ components:
         relayBase: { value: relay-order-8841 }
         relaySolana: { value: relay-order-8842 }
         resubmitCancelled: { value: refund-7731 }
+        keyReused: { value: refund-7731 }
         heldBase: { value: payout-9912 }
         payFromTreasury: { value: treasury-2026-11-01 }
         paySignedList: { value: payroll-2026-12 }
@@ -3302,6 +3363,7 @@ components:
             - SENDER_REQUIRED
             - SIGNED_PAYMENTS_REQUIRED
             - INVALID_SIGNED_PAYMENTS
+            - IDEMPOTENCY_KEY_REUSED
             - ALREADY_SENT
             - NONCE_ALREADY_USED
             - APPROVAL_REJECTED
