@@ -47,7 +47,7 @@ export type Dispatch<C extends Chain = Chain> = {
   /** ADR-0070: the signed payment list its items came from, exactly as submitted (a compact JWS), for the Signer to check. Null for a Dispatch submitted as `items`. */
   signedPayments: string | null;
   createdAt: Date;
-  /** #20: when a worker last claimed it; re-stamped as a heartbeat while it sends, and on a reclaim. */
+  /** #20: when a worker last claimed it; re-stamped as a heartbeat while it sends, and on a reclaim. While `queued` after an outage: the earliest time it may be claimed again (ADR-0072). */
   claimedAt: Date | null;
   /** #169: when a worker first claimed it, never re-stamped: the timeline's `claimed`. */
   firstClaimedAt: Date | null;
