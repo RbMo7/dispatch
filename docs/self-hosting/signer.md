@@ -173,7 +173,7 @@ The Base Sender may sign only on Base mainnet (chain ID 8453), only to USDC's co
 A policy is optional, but an address without one is signed for unconditionally, for anyone holding the bearer token. Give every production address a policy. [`signer/README.md`](../../signer/README.md#rules) defines each rule exactly.
 
 - `chainIds` (Base only). The chain IDs the key may sign for. Use `[8453]` for Base mainnet.
-- `allowedDestinations`. On Base, every contract or address a transaction calls. On Solana, every program it uses, besides System, Token, Token-2022, Associated Token, and ComputeBudget.
+- `allowedDestinations`. On Base, every contract or address a transaction calls. On Solana, every program it uses, besides System, Token, Token-2022, Associated Token, and ComputeBudget. The Signer does not read what a listed Solana program does, so list only programs you trust with everything the key holds.
 - `maxNativePerTransaction`. The most ETH or SOL one transaction may move.
 - `maxTokenPerTransaction`. The most of each listed token one transaction may move, keyed by token contract (Base) or mint (Solana).
 - `allowedSafe` (Base only, needs `chainIds`). Pins the key to one Safe: it signs only that Safe's `execTransaction` and the matching `safeTransaction` typed data, and only as a delegatecall to MultiSendCallOnly with zero gas and refund fields. `allowedMultiSend` overrides the MultiSendCallOnly addresses (the defaults are Safe 1.4.1 and 1.3.0). Use it for a Safe's executor and delegate keys. The nested payments are not decoded; the owners' confirmation is the control.
@@ -189,6 +189,7 @@ A misspelled rule, a bad address, or a bad amount stops the Signer at startup. B
 - **A token Payment on Base goes to the token contract.** List the token contract in `allowedDestinations`. Listing the recipient is not enough, because the transaction's `to` is the contract.
 - **A Bulk Call needs its aggregator and every item's target listed.** On Base, the aggregator contract and each call inside it must be in `allowedDestinations`.
 - **Bulk Call ERC-20 items count against the Sender's token cap.** They spend the aggregator's balance, not the Sender's, but the Signer sums every ERC-20 `transfer` in the transaction.
+- **On Solana, a cap refuses programs you did not list.** The Signer cannot count what an unknown program moves, so with `maxNativePerTransaction` or `maxTokenPerTransaction` set, a call to a program that is not in `allowedDestinations` is refused.
 - **Caps apply per transaction, so they cap a whole bundle.** The engine bundles several Payments into one transaction (one Bulk Call chunk on Base, up to a full message on Solana). A bundle whose total is over the cap is refused, even when each Payment is under it.
 - **Nothing in the Signer limits totals across transactions.** It has no daily cap. Only purchases have a total, set by each [seller list](#buy-only-from-signed-sellers). A compromised engine can still send many transactions that are each within the policy. Keep only what you need in each Sender. For a cap per day that the chain enforces, use a Multisig Sender with an [allowance](./multisig.md#pay-within-an-allowance).
 - **On Solana, `allowedDestinations` doesn't restrict recipients.** It lists programs. Cap the amounts to limit how much leaves, or pay only from signed lists.
