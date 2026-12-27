@@ -194,6 +194,14 @@ function allSignaturesVerify(tx: VersionedTransaction): boolean {
  */
 type ExpiryRecord = { lastValidBlockHeight: number };
 
+/**
+ * How many blocks of expiry records a handler keeps, about two days: well past
+ * the re-watch of an abandoned transaction, the last thing to read one.
+ */
+const EXPIRY_RECORD_BLOCKS = 432_000;
+/** How many bundles' signatures `sign` remembers. A bundle's Calls are signed one after another, so only the newest matter. */
+const SIGNED_BUNDLES_KEPT = 1_000;
+
 /** A durable-nonce transaction (AdvanceNonceAccount first) never expires: its "blockhash" is the nonce value. */
 function usesDurableNonce(tx: VersionedTransaction): boolean {
   const first = tx.message.compiledInstructions[0];
@@ -619,6 +627,10 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       paymentLists,
     );
     this.signByChunk.set(encoded.chunkNonce, promise);
+    if (this.signByChunk.size > SIGNED_BUNDLES_KEPT) {
+      const [oldest] = this.signByChunk.keys();
+      this.signByChunk.delete(oldest!);
+    }
 
     const result = await promise;
     if (!result.ok) this.signByChunk.delete(encoded.chunkNonce); // don't permanently cache a failure — a later legitimate retry should get a fresh attempt
@@ -696,7 +708,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
     }
 
     const hash = bs58.encode(signatureBytes);
-    this.expiryByHash.set(hash, { lastValidBlockHeight });
+    this.rememberExpiry(hash, { lastValidBlockHeight });
     log.debug({ hash }, 'signed transaction');
 
     return ok(
@@ -937,8 +949,18 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       lastValidBlockHeight:
         (await this.connection.getBlockHeight('confirmed')) + BLOCKHASH_VALIDITY_BLOCKS,
     };
-    this.expiryByHash.set(hash, record);
+    this.rememberExpiry(hash, record);
     return record;
+  }
+
+  /** Records arrive in about the order of their heights, so the ones to forget are at the front. */
+  private rememberExpiry(hash: string, record: ExpiryRecord): void {
+    this.expiryByHash.set(hash, record);
+    const oldestKept = record.lastValidBlockHeight - EXPIRY_RECORD_BLOCKS;
+    for (const [known, { lastValidBlockHeight }] of this.expiryByHash) {
+      if (lastValidBlockHeight >= oldestKept) break;
+      this.expiryByHash.delete(known);
+    }
   }
 
   /** ADR-0042: at worker start, re-learns an expiry bound for every in-flight transaction, so `getStatus` can still prove expiry after a restart. */
