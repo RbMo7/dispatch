@@ -256,6 +256,10 @@ export const CATALOGUE = {
         : 'Nobody decided on the Proposal by its deadline.',
     next: 'Check the multisig before sending it again: someone may still approve and execute it.',
   },
+  IDEMPOTENCY_KEY_REUSED: {
+    title: 'Idempotency-Key already used',
+    next: 'If it was a new payment, send it with a new key.',
+  },
   ALREADY_CLAIMED: {
     title: 'Already claimed',
     text: 'The worker already claimed this Dispatch, so it can no longer be cancelled.',

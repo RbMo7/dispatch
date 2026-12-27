@@ -249,6 +249,21 @@ describe('signedPayments on POST /v1/dispatch (ADR-0070)', () => {
     });
   });
 
+  it('answers the same payments signed again with the Dispatch the first list made', async () => {
+    const { store, post } = await setup();
+    const first = await post({ signedPayments: jws(claims({ iat: nowSeconds() - 9 })) });
+    expect(first.status).toBe(202);
+
+    expect(await post({ signedPayments: jws() })).toEqual(first);
+
+    const other = claims({ payments: [{ recipient: ALICE, asset: 'ETH', amount: '8' }] });
+    expect(await post({ signedPayments: jws(other) })).toMatchObject({
+      status: 409,
+      body: { code: 'IDEMPOTENCY_KEY_REUSED' },
+    });
+    expect((await store.listDispatches({ limit: 10, after: null })).length).toBe(1);
+  });
+
   it('refuses a list beside items, a Bulk Call or a signed transaction', async () => {
     const { post } = await setup();
     const signedPayments = jws();
