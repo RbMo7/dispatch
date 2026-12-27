@@ -1,4 +1,4 @@
-Status: approved 2026-12-25, not built; decisions in ADR-0071
+Status: approved 2026-12-25; steps 1 to 3 built, step 4 not; decisions in ADR-0071
 
 # Paying for x402 APIs
 

@@ -85,6 +85,7 @@ For each asset, the check adds up everything a Dispatch needs from each payer:
 - **Fees, on Solana.** The SOL for each transaction's fee, any priority fee, and the rent for every recipient token account the engine has to create, estimated for the Dispatch's own items.
 - **The real payer.** Each amount is checked against whoever pays it. The Sender pays almost everything. A Bulk Call's ERC-20 items are paid from the aggregator contract's own balance, so they are checked against the aggregator.
 - **Money already promised, for a Multisig Sender.** Open Proposals, Calls waiting to be proposed, and timed-out Proposals the engine still watches all hold back part of the balance. The check subtracts that `committed` amount first, so a second Dispatch cannot spend what the first is waiting to pay.
+- **Money promised to sellers.** A signed [purchase](./openapi.yaml#buy-from-an-x402-seller) can be taken by its seller at any moment until it expires, so the check leaves that amount alone. When it is what makes a Dispatch short, `chainDetail.promised` says how much it is.
 
 A `call` item is not counted, not even the `value` a Base call sends. The engine does not read what your encoded call spends, so make sure the Sender holds enough for your calls yourself. If the engine cannot read a balance at all, for example because the RPC is down, it fails the affected items rather than send them unchecked.
 

@@ -248,7 +248,7 @@ An API that takes [x402](https://www.x402.org) payments answers a request with a
 
 The price is not known in advance, so a list of payments cannot cover it. Your system signs a list of sellers instead: who may be paid, the most for one payment, and the most in total. With `allowSignedSellers` the Signer signs a purchase only for a seller on such a list. A hacked engine, or a tricked agent, cannot pay anyone else. It can still spend what is left of the totals with the listed sellers.
 
-The engine does not ask for purchases yet, so for now the rule is only of use to a caller of the Signer's own API. [`signer/README.md`](../../signer/README.md#purchases) has the request, the list's format and every check.
+Your callers then buy with [Buy from an x402 seller](../openapi.yaml#buy-from-an-x402-seller). [`signer/README.md`](../../signer/README.md#purchases) has the list's format and every check the Signer makes.
 
 1. Give purchases a Base Sender of their own, and keep little USDC in it. It needs no ETH to buy.
 2. Set up that key to [pay only from signed lists](#pay-only-from-signed-lists). Without that rule, a hacked engine could skip the list of sellers and send an ordinary transfer, so the Signer refuses to start.
@@ -263,13 +263,16 @@ The engine does not ask for purchases yet, so for now the rule is only of use to
    }
    ```
 
-4. Restart the Signer.
+4. Restart the Signer. The API learns of the rule from the worker within five minutes. Until then it answers a purchase with `PURCHASES_NOT_ALLOWED`.
 
 Know these before you turn it on:
 
 - **Totals count what was signed.** An amount the seller never took stays spent until you sign a new list.
 - **Valid lists add up.** Two lists that name one seller allow both totals. A list cannot be withdrawn before it expires, so keep the expiry short, or remove its key from the policy and restart the Signer.
 - **The record holds the totals.** Run one Signer per key here too: two Signers with a record each would each allow the full total. If the file is lost, the Signer refuses every list signed before it started a new one. Sign the sellers again under a new id, with what is left of each total.
+- **A payout and a purchase can race.** The engine does not promise money twice: a payout leaves alone what sellers can still take, and a purchase leaves alone what other purchases can. But a purchase does not see a payout that was sent and is not in a block yet. If both spend the same money, the seller's payment fails on the chain. That is another reason to give purchases a Sender of their own.
+- **A payment the seller has taken counts twice for about a minute.** It has left the balance, and the engine still counts it as promised until Base can no longer undo it. A nearly empty Sender can refuse a purchase in that minute. It never overspends.
+- **Upgrade the Signer before you add the rule.** An older one does not know it and refuses to start.
 - **Only USDC on Base and Base Sepolia.** `allowedDestinations`, if you set it, must list the USDC contract.
 
 ## 5. Create the bearer token

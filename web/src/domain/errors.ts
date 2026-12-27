@@ -224,6 +224,25 @@ export const CATALOGUE = {
     next: 'Fix the list, sign it again and send it.',
     fix: () => docs('Sign your payments', 'guides/signed-payments'),
   },
+  UNSUPPORTED_PURCHASE: {
+    title: 'Purchase not supported',
+    next: "Pick another entry of the seller's `accepts`: USDC on Base, x402 version 2, the `exact` scheme.",
+  },
+  INVALID_SELLER_LIST: {
+    title: 'Seller list not usable',
+    next: 'Fix the list, sign it again and send it.',
+    fix: () => docs('Buy only from signed sellers', 'self-hosting/signer'),
+  },
+  PURCHASES_NOT_ALLOWED: {
+    title: 'Sender cannot buy',
+    next: "Name a Sender whose key has allowSignedSellers in the Signer's policy.",
+    fix: () => docs('Buy only from signed sellers', 'self-hosting/signer'),
+  },
+  PURCHASE_TIMED_OUT: {
+    title: 'Purchase not signed in time',
+    text: 'Nobody signed it within 60 seconds, so it never will be. Nothing was paid.',
+    next: 'Check that the worker runs and reaches the Signer, then buy again.',
+  },
   ALREADY_SENT: {
     title: 'Already sent',
     text: ({ message }) => {

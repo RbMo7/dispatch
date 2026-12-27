@@ -28,6 +28,13 @@ tags:
       payments and contract calls that the engine builds and signs. A Relay Dispatch carries one
       transaction someone else already signed. Every route answers at once: you create a Dispatch,
       then poll it until each item is final.
+  - name: Purchases
+    description: |
+      A Purchase is one [x402](https://www.x402.org) payment: an API asks for a price, and the
+      engine answers with a signature that lets that seller take exactly that much USDC. The seller's
+      side sends the transaction and pays the gas, so a Purchase is never a Dispatch. The Signer signs
+      one only for a seller on a list your own system signed. [Buy only from signed
+      sellers](./self-hosting/signer.md#buy-only-from-signed-sellers) sets that up. USDC on Base only.
   - name: Flag Rules
     description: |
       Conditions the operator sets, which every Managed Dispatch is checked against when it is
@@ -1307,6 +1314,481 @@ paths:
                   value:
                     code: NOT_HELD
                     message: this Dispatch is not held, so there is nothing to release
+
+  /v1/purchases:
+    post:
+      tags: [Purchases]
+      operationId: createPurchase
+      summary: Buy from an x402 seller
+      description: |
+        Has one x402 payment signed, and answers with it in the same request. An API that wants payment
+        answers `402` with the prices it accepts. Send the entry you chose, unchanged, as
+        `paymentRequirements`, with a list of sellers your own system signed as `sellerList`.
+
+        When `status` is `signed`, `payload` is what an x402 client sends the seller in its
+        `PAYMENT-SIGNATURE` header. The seller can take the money until `validBefore`. Whoever holds
+        `payload` can claim what was bought, so keep it as you would a password. The engine shows it
+        only here and in [Get a purchase](#get-a-purchase), and deletes it once the purchase is final.
+
+        The answer is `200` once the purchase is signed or has failed, so read `status`. It is `202`
+        with `queued` when it was not signed within ten seconds. Read it again with [Get a
+        purchase](#get-a-purchase), or repeat the request. A purchase that is not signed within 60
+        seconds fails with `PURCHASE_TIMED_OUT` and is never signed after that.
+
+        The `Idempotency-Key` is the purchase's id. The same key always returns the same purchase,
+        whatever the rest of the request says, and USDC takes the payment for one id at most once. So
+        when an answer is lost, repeat the request with the same key. A new key is a new payment.
+
+        `400` stores nothing and does not use up its key. Unlike a refused Dispatch, it is not kept
+        under [Rejected](./openapi.yaml#list-refused-requests).
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: |
+            The purchase's id, which you choose: 1 to 100 letters, digits or any of `. _ : ~ -`. Use a
+            random one, such as a UUID. The payment on the chain carries a hash of it, so anyone can
+            check a guess at an id that is easy to guess.
+          schema: { type: string, minLength: 1, maxLength: 100, pattern: '^[A-Za-z0-9_.:~-]+$' }
+          examples:
+            buyForecast: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
+            buyShort: { value: 91b2e5a0-3c74-4d8f-a6e1-000000000019 }
+            buyLate: { value: 7e1b3f60-52ad-4c8e-b0f9-64a1c2d8e573 }
+            overThePrice: { value: 0d4c7a15-9be2-4f63-8a70-1f5e6b2c9d38 }
+            otherToken: { value: 5a9e2d71-3f08-4b6c-91d4-c7e0a8f61b25 }
+            senderMayNotBuy: { value: e2f86b03-7c1d-4a95-b8e6-3d90a5c4f712 }
+            keyWithSpaces: { value: my first purchase }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PurchaseRequest'
+            examples:
+              buyForecast:
+                summary: Buy one answer from a listed seller
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '10000'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+              buyShort:
+                summary: More than the Sender has left
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '50000'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+              buyLate:
+                summary: A purchase the worker does not sign in time
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '10000'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+              overThePrice:
+                summary: A price over the seller's cap
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '50001'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+              otherToken:
+                summary: A price in a token other than USDC
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '10000'
+                    asset: '0x808456652fdb597867f38412077A9182bf77359F'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+              senderMayNotBuy:
+                summary: A Sender whose key buys nothing
+                value:
+                  chain: base
+                  sender: signed
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '10000'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+              keyWithSpaces:
+                summary: A key with spaces in it
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '10000'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/forecast
+      responses:
+        '200':
+          description: The purchase, signed or failed. A repeated key gets its purchase in its current state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Purchase'
+              examples:
+                buyForecast:
+                  summary: Signed
+                  value:
+                    purchaseId: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1
+                    status: signed
+                    chain: base
+                    sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                    network: eip155:84532
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    amount: '10000'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    sellerName: Weather API
+                    sellerListId: sellers-2026-12
+                    resource: https://api.example.com/forecast
+                    createdAt: '2026-12-27T15:47:57.456Z'
+                    validBefore: '2026-12-27T15:48:57.000Z'
+                    transactionHash: null
+                    error: null
+                    payload:
+                      signature: '0x799a32b70990e78f31b050c7dd0933423c416ac8c95c438947a60767f3588c206ddc4fc95f75b104d4810ae4faa30efdf12b319bb7da7cceedf40b487806afc61b'
+                      authorization:
+                        from: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14'
+                        to: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                        value: '10000'
+                        validAfter: '0'
+                        validBefore: '1798386537'
+                        nonce: '0x4cdf14a3ec07ac52e0256e885c6f6562e65a672561619de9b616663b5ae468f8'
+                buyShort:
+                  summary: Not enough money
+                  value:
+                    purchaseId: 91b2e5a0-3c74-4d8f-a6e1-000000000019
+                    status: failed
+                    chain: base
+                    sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                    network: eip155:84532
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    amount: '50000'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    sellerName: Weather API
+                    sellerListId: sellers-2026-12
+                    resource: https://api.example.com/forecast
+                    createdAt: '2026-12-27T15:48:04.163Z'
+                    validBefore: null
+                    transactionHash: null
+                    error:
+                      code: INSUFFICIENT_FUNDS
+                      message: the Sender does not hold enough on top of what it has already promised
+                      chainDetail: { asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', short: '40000', balance: '990000', promised: '980000' }
+        '202':
+          description: Stored, but not signed within ten seconds. Read it again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Purchase'
+              examples:
+                buyLate:
+                  summary: Not signed yet
+                  value:
+                    purchaseId: 7e1b3f60-52ad-4c8e-b0f9-64a1c2d8e573
+                    status: queued
+                    chain: base
+                    sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                    network: eip155:84532
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    amount: '10000'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    sellerName: Weather API
+                    sellerListId: sellers-2026-12
+                    resource: https://api.example.com/forecast
+                    createdAt: '2026-12-27T15:47:57.456Z'
+                    validBefore: null
+                    transactionHash: null
+                    error: null
+        '400':
+          description: The request is invalid. Nothing was stored, and the `Idempotency-Key` is not used up.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/PlainError'
+                  - $ref: '#/components/schemas/RequestError'
+              examples:
+                overThePrice:
+                  summary: A price over the seller's cap
+                  value:
+                    code: INVALID_SELLER_LIST
+                    message: 'sellerList cannot be used: 50001 is over the seller''s maxPerPayment 50000'
+                otherToken:
+                  summary: A price in a token other than USDC
+                  value:
+                    code: UNSUPPORTED_PURCHASE
+                    message: only USDC on Base or Base Sepolia can be spent, not 0x808456652fdb597867f38412077A9182bf77359F on eip155:84532
+                senderMayNotBuy:
+                  summary: A Sender whose key buys nothing
+                  value:
+                    code: PURCHASES_NOT_ALLOWED
+                    message: 'the Sender "signed" cannot buy: its key has no allowSignedSellers in the Signer''s policy'
+                keyWithSpaces:
+                  summary: A key with spaces in it
+                  value: { error: 'the Idempotency-Key must be 1 to 100 letters, digits or any of . _ : ~ -' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    get:
+      tags: [Purchases]
+      operationId: listPurchases
+      summary: List purchases
+      description: |
+        Every purchase, newest first, a page at a time. Pass `nextCursor` back as `cursor` until it is
+        `null`. The list never carries `payload`: only [Get a purchase](#get-a-purchase) does.
+      parameters:
+        - name: status
+          in: query
+          description: Only purchases in this status.
+          schema: { $ref: '#/components/schemas/PurchaseStatus' }
+        - name: sender
+          in: query
+          description: Only purchases this Sender pays for, by its name.
+          schema: { type: string, minLength: 1 }
+          examples:
+            recentPurchases: { value: agents }
+            unknownSender: { value: ops }
+        - name: limit
+          in: query
+          description: Purchases per page.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+          examples:
+            recentPurchases: { value: 2 }
+        - name: cursor
+          in: query
+          description: The `nextCursor` of the previous page, passed back as it came.
+          schema: { type: string }
+          examples:
+            badCursor: { value: not-a-cursor }
+      responses:
+        '200':
+          description: One page of purchases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PurchasePage'
+              examples:
+                recentPurchases:
+                  summary: The latest two of one Sender
+                  value:
+                    purchases:
+                      - purchaseId: 91b2e5a0-3c74-4d8f-a6e1-000000000019
+                        status: failed
+                        chain: base
+                        sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                        network: eip155:84532
+                        asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                        amount: '50000'
+                        payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                        sellerName: Weather API
+                        sellerListId: sellers-2026-12
+                        resource: https://api.example.com/forecast
+                        createdAt: '2026-12-27T15:48:04.163Z'
+                        validBefore: null
+                        transactionHash: null
+                        error:
+                          code: INSUFFICIENT_FUNDS
+                          message: the Sender does not hold enough on top of what it has already promised
+                          chainDetail: { asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', short: '40000', balance: '990000', promised: '980000' }
+                      - purchaseId: 91b2e5a0-3c74-4d8f-a6e1-000000000017
+                        status: signed
+                        chain: base
+                        sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                        network: eip155:84532
+                        asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                        amount: '50000'
+                        payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                        sellerName: Weather API
+                        sellerListId: sellers-2026-12
+                        resource: https://api.example.com/forecast
+                        createdAt: '2026-12-27T15:48:03.925Z'
+                        validBefore: '2026-12-27T15:58:03.000Z'
+                        transactionHash: null
+                        error: null
+                    nextCursor: WyIyMDI2LTEyLTI3VDE1OjQ4OjAzLjkyNTAwMFoiLCI5MWIyZTVhMC0zYzc0LTRkOGYtYTZlMS0wMDAwMDAwMDAwMTciXQ
+        '400':
+          description: The cursor is not one this API issued, or no Sender has the name.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/PlainError'
+                  - $ref: '#/components/schemas/RequestError'
+              examples:
+                badCursor:
+                  summary: A cursor the API did not issue
+                  value: { error: cursor is not one this API issued }
+                unknownSender:
+                  summary: A name no Sender has
+                  value: { code: UNKNOWN_SENDER, message: 'no Sender named "ops"' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/purchases/{id}:
+    get:
+      tags: [Purchases]
+      operationId: getPurchase
+      summary: Get a purchase
+      description: |
+        One purchase as it stands, with `payload` while it is `signed`. Two outcomes are read from the
+        chain once Base can no longer undo them, about a minute behind its newest block: `settled`, the
+        seller took the money, and `expired`, it did not and no longer can. `settled` does not say that
+        the seller answered well. x402 has no refund.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The purchase's id, which is the `Idempotency-Key` it was created with.
+          schema: { type: string }
+          examples:
+            signedPurchase: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
+            settledPurchase: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
+            expiredPurchase: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
+            notFound: { value: 00000000-0000-4000-8000-000000000000 }
+            unauthorized: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
+      responses:
+        '200':
+          description: The purchase.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Purchase'
+              examples:
+                signedPurchase:
+                  summary: Signed, and not taken yet
+                  value:
+                    purchaseId: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1
+                    status: signed
+                    chain: base
+                    sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                    network: eip155:84532
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    amount: '10000'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    sellerName: Weather API
+                    sellerListId: sellers-2026-12
+                    resource: https://api.example.com/forecast
+                    createdAt: '2026-12-27T15:47:57.456Z'
+                    validBefore: '2026-12-27T15:48:57.000Z'
+                    transactionHash: null
+                    error: null
+                    payload:
+                      signature: '0x799a32b70990e78f31b050c7dd0933423c416ac8c95c438947a60767f3588c206ddc4fc95f75b104d4810ae4faa30efdf12b319bb7da7cceedf40b487806afc61b'
+                      authorization:
+                        from: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14'
+                        to: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                        value: '10000'
+                        validAfter: '0'
+                        validBefore: '1798386537'
+                        nonce: '0x4cdf14a3ec07ac52e0256e885c6f6562e65a672561619de9b616663b5ae468f8'
+                settledPurchase:
+                  summary: The seller took the money
+                  value:
+                    purchaseId: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1
+                    status: settled
+                    chain: base
+                    sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                    network: eip155:84532
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    amount: '10000'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    sellerName: Weather API
+                    sellerListId: sellers-2026-12
+                    resource: https://api.example.com/forecast
+                    createdAt: '2026-12-27T15:47:57.456Z'
+                    validBefore: '2026-12-27T15:48:57.000Z'
+                    transactionHash: '0x5be91b6b295545f8b7d5c671934e184bd354f4519baa9e4736250ef835b589d2'
+                    error: null
+                expiredPurchase:
+                  summary: The seller never took it
+                  value:
+                    purchaseId: c0a7d9b4-61e3-4f0a-8b25-90d1f3e7a6c8
+                    status: expired
+                    chain: base
+                    sender: { name: agents, address: '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14' }
+                    network: eip155:84532
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    amount: '20000'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    sellerName: Weather API
+                    sellerListId: sellers-2026-12
+                    resource: https://api.example.com/forecast
+                    createdAt: '2026-12-27T15:48:01.744Z'
+                    validBefore: '2026-12-27T15:48:06.000Z'
+                    transactionHash: null
+                    error: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No purchase has this id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlainError'
+              examples:
+                notFound:
+                  summary: No such purchase
+                  value: { error: not found }
 
   /v1/flag-rules:
     get:
@@ -3302,6 +3784,10 @@ components:
             - SENDER_REQUIRED
             - SIGNED_PAYMENTS_REQUIRED
             - INVALID_SIGNED_PAYMENTS
+            - UNSUPPORTED_PURCHASE
+            - INVALID_SELLER_LIST
+            - PURCHASES_NOT_ALLOWED
+            - PURCHASE_TIMED_OUT
             - ALREADY_SENT
             - NONCE_ALREADY_USED
             - APPROVAL_REJECTED
@@ -3851,6 +4337,110 @@ components:
           type: [string, 'null']
           description: Pass it as `cursor` for the next page. `null` on the last page, and only there.
 
+    PurchaseStatus:
+      type: string
+      enum: [queued, signed, settled, expired, failed]
+      description: '`queued` waits for the Signer. `signed`: the seller can take the money until `validBefore`. The rest are final. `settled`: the seller took it. `expired`: it did not, and no longer can. `failed`: it was never signed, so nothing can be paid.'
+
+    PurchaseRequest:
+      type: object
+      additionalProperties: false
+      required: [chain, x402Version, paymentRequirements, sellerList]
+      properties:
+        chain: { const: base, description: Only Base has purchases so far. }
+        sender: { type: string, minLength: 1, description: 'The Sender that pays, by its name. Left out, the chain''s default Sender pays. Its key needs `allowSignedSellers`, and it cannot be a Multisig Sender.' }
+        x402Version: { const: 2, description: The version in the seller's answer. }
+        paymentRequirements:
+          type: object
+          additionalProperties: true
+          required: [scheme, network, amount, asset, payTo, maxTimeoutSeconds]
+          description: One entry of the seller's `accepts`, unchanged. Fields that are not listed here are allowed and ignored.
+          properties:
+            scheme: { const: exact }
+            network: { type: string, description: 'The seller''s network as CAIP-2: `eip155:8453` for Base, `eip155:84532` for Base Sepolia. It must be the one the engine is on.' }
+            amount: { $ref: '#/components/schemas/Amount' }
+            asset: { type: string, description: The contract of USDC on that network. }
+            payTo: { type: string, description: The seller's address. }
+            maxTimeoutSeconds: { type: integer, minimum: 1, maximum: 3600, description: How long the seller has to take the money. `validBefore` is this long after signing. }
+            extra:
+              type: [object, 'null']
+              additionalProperties: true
+              description: Only `assetTransferMethod` is read, and must be `eip3009` when it is there.
+        sellerList:
+          type: string
+          minLength: 1
+          description: The Signed Seller List, a compact JWS your own system signed. It names the seller, the most for one payment and the most in total.
+        resource: { type: string, maxLength: 2048, description: 'What you are buying, for people. Decides nothing.' }
+
+    PurchaseFields:
+      type: object
+      required: [purchaseId, status, chain, sender, network, asset, amount, payTo, sellerName, sellerListId, resource, createdAt, validBefore, transactionHash, error]
+      properties:
+        purchaseId: { type: string, description: The `Idempotency-Key` it was created with. }
+        status: { $ref: '#/components/schemas/PurchaseStatus' }
+        chain: { const: base }
+        sender: { $ref: '#/components/schemas/SenderRef' }
+        network: { type: string, description: CAIP-2. }
+        asset: { type: string, description: The token's contract. }
+        amount: { $ref: '#/components/schemas/Amount' }
+        payTo: { type: string }
+        sellerName: { type: [string, 'null'], description: The name your seller list gives this seller. }
+        sellerListId: { type: [string, 'null'], description: The `jti` of your seller list. }
+        resource: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        validBefore: { type: [string, 'null'], format: date-time, description: The seller can take the money until then. `null` until the Signer is asked. }
+        transactionHash: { type: [string, 'null'], description: 'The seller''s transaction, once `settled`. Stays `null` when the engine''s RPC could not find it: the money was taken all the same.' }
+        error:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/Error'
+          description: '`null` unless the purchase failed.'
+
+    Purchase:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/PurchaseFields'
+      unevaluatedProperties: false
+      properties:
+        payload:
+          type: object
+          additionalProperties: false
+          required: [signature, authorization]
+          description: Only while `signed`. The payment for the seller, exactly as an x402 client sends it. Keep it secret.
+          properties:
+            signature: { type: string }
+            authorization:
+              type: object
+              additionalProperties: false
+              required: [from, to, value, validAfter, validBefore, nonce]
+              description: What was signed, an EIP-3009 `TransferWithAuthorization`. Times are whole seconds since 1970, as strings.
+              properties:
+                from: { type: string }
+                to: { type: string }
+                value: { $ref: '#/components/schemas/Amount' }
+                validAfter: { const: '0' }
+                validBefore: { type: string }
+                nonce: { type: string, description: 'keccak256 of `dispatch-purchase `, a space included, and the purchase''s id.' }
+
+    PurchaseRow:
+      type: object
+      description: A purchase without `payload`.
+      allOf:
+        - $ref: '#/components/schemas/PurchaseFields'
+      unevaluatedProperties: false
+
+    PurchasePage:
+      type: object
+      additionalProperties: false
+      required: [purchases, nextCursor]
+      properties:
+        purchases:
+          type: array
+          items: { $ref: '#/components/schemas/PurchaseRow' }
+        nextCursor:
+          type: [string, 'null']
+          description: Pass it as `cursor` for the next page. `null` on the last page, and only there.
+
     ReadError:
       type: object
       additionalProperties: false
@@ -3978,7 +4568,7 @@ components:
                         - $ref: '#/components/schemas/ReadError'
                     committed:
                       $ref: '#/components/schemas/Amount'
-                      description: What open Proposals and Calls waiting to be proposed already hold back. Always `0` for a plain Sender.
+                      description: 'What is already spoken for, so the Funding Check does not spend it. For a Multisig Sender: open Proposals, and Calls waiting to be proposed. For a plain Sender: purchases the seller can still take.'
         signerKey:
           description: What the Signer reported about the key the engine signs with, as the worker last read it.
           oneOf:
@@ -4005,6 +4595,10 @@ components:
                 requireSignedPayments:
                   type: array
                   description: The public keys whose signed lists this key pays from. Absent when it needs no signed list.
+                  items: { type: string }
+                allowSignedSellers:
+                  type: array
+                  description: The public keys whose seller lists this key makes [purchases](./openapi.yaml#buy-from-an-x402-seller) from. Absent when it makes none.
                   items: { type: string }
                 readAt: { type: string, format: date-time }
             - title: A failed read

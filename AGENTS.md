@@ -79,10 +79,11 @@ The chain engine, through PR #108:
 
 ### Partly built
 
-- Paying for x402 APIs: `.scratch/x402-purchases/spec.md`; ADR-0071. A key signs an x402 purchase only for a seller on a list the caller's own system signed, within that list's caps. USDC on Base first. The Signer's part is built (#201): `allowSignedSellers` in a policy, and `kind: "purchase"` on `POST /sign`. The engine never asks for one yet (#202 to #204).
+- Paying for x402 APIs: `.scratch/x402-purchases/spec.md`; ADR-0071. A key signs an x402 purchase only for a seller on a list the caller's own system signed, within that list's caps. USDC on Base first. Built: the Signer's part (#201), and the engine's (#202, #203): `/v1/purchases`, `src/purchases/`, and the Funding Check leaving promised money alone. Not built (#204): the console's view, a guide, a helper for the x402 SDK, and rows 19 and 20 of `scripts/flows/`.
 
 ### Unproven
 
+- Purchases on Base Sepolia itself, with a real seller or a hosted facilitator, and signed by a KMS or Privy key. On a local fork, `@x402/evm`'s own facilitator code took a purchase through the real USDC contract and the engine settled it.
 - Signed payments on Base Sepolia itself: rows 16 to 18 ran on a local fork for Base.
 
 - The Safe allowance on Base Sepolia itself and with Safe's hosted service: row 16 ran on a local fork, with `scripts/flows/safe-service.ts` in the service's place, because the shared Base key has no test ETH. Safe's allowance module 0.1.0, which exists on Base mainnet only, has not run at all.

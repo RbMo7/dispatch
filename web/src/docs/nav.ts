@@ -50,6 +50,7 @@ export const NAV: readonly NavSection[] = [
     title: 'REST API reference',
     pages: [
       { source: 'docs/openapi.yaml', tag: 'Dispatches', slug: 'rest/dispatches' },
+      { source: 'docs/openapi.yaml', tag: 'Purchases', slug: 'rest/purchases' },
       { source: 'docs/openapi.yaml', tag: 'Flag Rules', slug: 'rest/flag-rules' },
       { source: 'docs/openapi.yaml', tag: 'Assets', slug: 'rest/assets' },
       { source: 'docs/openapi.yaml', tag: 'Contracts', slug: 'rest/contracts' },

@@ -71,7 +71,7 @@ The Payments a caller's own system asked for, signed with a key neither the engi
 _Avoid_: Voucher, Intent, Payment File, Authorization
 
 **Purchase**:
-One x402 payment. The Signer signs it, the seller's facilitator sends it, and the engine only tracks it. Never a Dispatch: the engine sends nothing. Built in the Signer only so far (ADR-0071).
+One x402 payment. The Signer signs it, the seller's facilitator sends it, and the engine only tracks it. Never a Dispatch: the engine sends nothing. It is `queued`, then `signed` while the seller can take the money, and ends `settled`, `expired` or `failed` (ADR-0071).
 _Avoid_: x402 Dispatch, Order, Authorization
 
 **Signed Seller List**:

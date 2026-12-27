@@ -1,6 +1,6 @@
 # The Funding Check admits each Dispatch in claim order, and fails a Dispatch whole
 
-Accepted 2026-11-02. Amends ADR-0024 and ADR-0043. Issue #132.
+Accepted 2026-11-02. Amends ADR-0024 and ADR-0043. Issue #132. Amended by ADR-0071: what a Sender has promised to x402 sellers is subtracted from the balance as well.
 
 The Funding Check (ADR-0024) summed each asset's requirement across the whole claimed batch, and ADR-0043 added one network cost estimate shared by every Call of the batch. A shortfall failed every item behind that requirement. On Solana devnet the worker claimed several Dispatches at once. One of them carried 1,000 payments totalling 21.3 SOL, more than the Sender held, and every Dispatch in the batch failed with `INSUFFICIENT_FUNDS`. Two small ones failed with it, although the balance covered each of them alone. Whether a payment failed depended on which other Dispatches the worker happened to claim with it.
 

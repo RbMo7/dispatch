@@ -1,6 +1,6 @@
 # An x402 purchase is signed only for a seller on a signed list
 
-Accepted 2026-12-25. The Signer's part is built and the engine's is not: ADR-0068 gets its note with that. Amends ADR-0046 and ADR-0070 (the Signer signs a payment that is not a transaction, and remembers totals), ADR-0055 (what it reports) and ADR-0068 (what the Funding Check subtracts). Keeps ADR-0052 and ADR-0059. Spec: `.scratch/x402-purchases/spec.md`.
+Accepted 2026-12-25. Built in the Signer and the engine; the console and the guide are not. Amends ADR-0046 and ADR-0070 (the Signer signs a payment that is not a transaction, and remembers totals), ADR-0055 (what it reports) and ADR-0068 (what the Funding Check subtracts). Keeps ADR-0052 and ADR-0059. Spec: `.scratch/x402-purchases/spec.md`.
 
 With x402 a seller answers a request with a price, and the buyer answers with a signature that lets the seller take exactly that amount. On Base it is an EIP-3009 `TransferWithAuthorization` for USDC, which the seller's facilitator sends and pays gas for. Dispatch cannot do this today: the Signer signs whole transactions and Safe transactions, and the engine never gives a signature back.
 
@@ -36,6 +36,7 @@ A Signed Payment List (ADR-0070) names each payment in advance. Here the price i
 - With the rule on, a compromised engine or agent, or a stolen API or Signer token, cannot pay a seller that is not listed, or take more than what is left of the lists' totals. It can still spend that on listed sellers for nothing.
 - Several valid lists add up, and a list cannot be withdrawn before it expires. The operator can remove its key from the policy.
 - A signature leaves the engine for the first time. Whoever holds it can only pay that seller that amount, but may use it to claim what was bought. It is returned to the caller, kept out of lists, the console and logs, and wiped once the purchase is final.
+- A purchase is checked against the balance and the other purchases, not against a payout that was sent and is not in a block yet. When both spend the same money the seller's transfer reverts, and the purchase ends `expired`.
 - A Sender's balance now falls through transactions the engine did not send. Purchases are best given their own Sender with a small balance, which needs no ETH.
 - A seller that uses a new address for each request cannot be paid.
 - A seller that takes the money and answers badly has still been paid. x402 has no refund, and neither does this.
