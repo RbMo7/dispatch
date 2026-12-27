@@ -24,11 +24,13 @@ import {
   CONTAINER_SIGNER_CONFIG,
   CURVE,
   databaseEnv,
+  DEFAULT_POSTGRES_PASSWORD,
   DEFAULT_RPC,
   describeChains,
   DEV_KEYS,
   FAUCETS,
   isChainAddress,
+  isUrlSafePassword,
   NETWORK_NAMES,
   networkOf,
   sameAddress,
@@ -43,6 +45,7 @@ import {
 } from './init-plan.js';
 import {
   composeCommands,
+  composeDatabaseExists,
   composeReadiness,
   startServices,
   type Readiness,
@@ -404,7 +407,7 @@ async function askDatabase(
   ask: Asker,
   flags: Flags,
   firstRun: boolean,
-): Promise<Database | undefined> {
+): Promise<{ kind: 'compose' } | { kind: 'url'; url: string } | undefined> {
   const given = flags.database;
   if (typeof given === 'string') {
     if (given === 'compose') return { kind: 'compose' };
@@ -431,6 +434,28 @@ async function askDatabase(
       /^postgres(ql)?:\/\//.test(value) && URL.canParse(value) ? undefined : 'a postgres:// URL',
   });
   return { kind: 'url', url };
+}
+
+/** A password of its own for a Postgres Compose has not created yet; for one it has, the password it was created with. */
+async function composePassword(io: InitIo, ui: Ui, fileEnv: Env): Promise<string> {
+  // The shell's value first, as Compose reads them.
+  const set = io.env.POSTGRES_PASSWORD || fileEnv.POSTGRES_PASSWORD;
+  if (set) {
+    if (isUrlSafePassword(set)) return set;
+    throw new InitError(
+      'POSTGRES_PASSWORD goes into the database URL, so it can hold only letters, digits and . _ ~ -',
+    );
+  }
+  const exists = await composeDatabaseExists(io.run, io.root);
+  if (exists === false) return io.randomToken();
+  ui.info(
+    `${
+      exists
+        ? "Compose's Postgres already has data, and keeps the password it was created with"
+        : "Docker could not say whether Compose's Postgres already has data"
+    }: using the default password, "${DEFAULT_POSTGRES_PASSWORD}". Only this machine can reach that port. To change it: docs/self-hosting/install.md#change-the-postgres-password`,
+  );
+  return DEFAULT_POSTGRES_PASSWORD;
 }
 
 function freeKeyName(keystore: string, wanted: string): string {
@@ -706,7 +731,11 @@ async function setUp(io: InitIo, ui: Ui, ask: Asker, flags: Flags): Promise<numb
   const defaults = fileMode
     ? await askDefaults(ask, flags, enabled, sendersFile, choices)
     : new Map<Chain, SenderName>();
-  const database = await askDatabase(ask, flags, firstRun);
+  const chosen = await askDatabase(ask, flags, firstRun);
+  const database: Database | undefined =
+    chosen?.kind === 'compose'
+      ? { ...chosen, password: await composePassword(io, ui, fileEnv) }
+      : chosen;
 
   const newKeys = choices.filter((choice) => choice.signing.backend === 'local');
   const start = await ask.confirm({
@@ -807,6 +836,9 @@ async function setUp(io: InitIo, ui: Ui, ask: Asker, flags: Flags): Promise<numb
   }
   wrote(files.envPath, writePrivateFile(files.envPath, envText, now));
   const generated = Object.keys(tokens);
+  if (updates.POSTGRES_PASSWORD && updates.POSTGRES_PASSWORD !== fileEnv.POSTGRES_PASSWORD) {
+    generated.push('POSTGRES_PASSWORD');
+  }
   if (generated.length > 0) {
     ui.info(
       `Generated ${listed(generated)} into ${relative(files.envPath)}. They are not shown here; read them from the file.`,
@@ -816,7 +848,7 @@ async function setUp(io: InitIo, ui: Ui, ask: Asker, flags: Flags): Promise<numb
   // The process environment already holds the old .env, loaded at startup, so the new file wins.
   const finalEnv: Env = { ...io.env, ...parseEnvText(envText) };
   const backends = backendsIn(signerConfig);
-  ui.note('Before you rely on it', nextSteps(choices, heldKeys, backends));
+  ui.note('Before you rely on it', nextSteps(choices, heldKeys, backends, signerConfig));
 
   const ownDatabase = (finalEnv.CONTAINER_DATABASE_URL ?? '') !== '';
   let servicesUp = true;
@@ -829,6 +861,7 @@ async function setUp(io: InitIo, ui: Ui, ask: Asker, flags: Flags): Promise<numb
       io.root,
       {
         ownDatabase,
+        settings: updates,
         ...(backends.has('local') && passphrase ? { passphrase } : {}),
       },
     );
@@ -875,10 +908,19 @@ function listed(names: readonly string[]): string {
   return names.length === 1 ? names[0]! : `${names.slice(0, -1).join(', ')} and ${names.at(-1)!}`;
 }
 
+/** No rule in this Signer entry's policy limits what the key pays. */
+function isUncapped(entry: unknown): boolean {
+  const policy = (entry as { policy?: Record<string, unknown> } | undefined)?.policy ?? {};
+  return !['maxNativePerTransaction', 'maxTokenPerTransaction', 'requireSignedPayments'].some(
+    (rule) => Object.hasOwn(policy, rule),
+  );
+}
+
 function nextSteps(
   choices: readonly ChainChoice[],
   held: readonly HeldKey[],
   backends: ReadonlySet<string>,
+  signerConfig: Readonly<Record<string, unknown>>,
 ): string[] {
   const lines = [
     'Each key has a default policy (its chain and, for a multisig, its pin). Tighten it:',
@@ -886,6 +928,16 @@ function nextSteps(
   ];
   choices.forEach((choice, i) => {
     const key = held[i]!.address;
+    if (
+      choice.network === 'main' &&
+      choice.sender.kind === 'plain' &&
+      isUncapped(signerConfig[key])
+    ) {
+      lines.push(
+        `${key} pays from mainnet with no limit: whoever takes over the worker can empty it. Before you fund it, give its policy maxNativePerTransaction and maxTokenPerTransaction, or requireSignedPayments:`,
+        '  docs/self-hosting/signer.md#4-write-a-policy-for-every-address',
+      );
+    }
     if (choice.sender.kind === 'squads') {
       lines.push(
         `Add ${key} to the Squads multisig with Initiate and Execute only (mask 5), and make it the rent collector:`,

@@ -420,6 +420,138 @@ describe('pnpm dispatch init --yes', () => {
   });
 });
 
+describe("Compose's Postgres password", () => {
+  const VOLUME = 'dispatch_postgres-data';
+  const ARGS = ['--yes', '--chains', 'solana', '--solana-signer', 'keyfile'];
+
+  /** Docker answers as it does with (or without) an earlier Postgres volume, and every service comes up. */
+  function docker(t: ReturnType<typeof harness>, volumes: string[]) {
+    const ran: { command: string; env: Env | undefined }[] = [];
+    t.io.run = (command, args, options) => {
+      const line = [command, ...args].join(' ');
+      ran.push({ command: line, env: options?.env });
+      const stdout = line.startsWith('docker compose config')
+        ? JSON.stringify({ volumes: { 'postgres-data': { name: VOLUME } } })
+        : line.startsWith('docker volume ls')
+          ? `${volumes.join('\n')}\n`
+          : '';
+      return Promise.resolve({ code: 0, stdout, stderr: '' });
+    };
+    t.io.readiness = {
+      container: () => Promise.resolve({ State: 'running', Health: 'healthy' }),
+      answers: () => Promise.resolve(true),
+      logs: () => Promise.resolve('{"msg":"worker started"}'),
+    };
+    return ran;
+  }
+
+  it('is generated when the volume does not exist yet, and the services start with it', async () => {
+    const t = harness();
+    writeFileSync(
+      path.join(t.root, '.env'),
+      'DATABASE_URL=postgres://dispatch:dispatch@localhost:5432/dispatch\nPOSTGRES_PASSWORD=\n',
+    );
+    const ran = docker(t, [`${VOLUME}-of-another-project`]);
+
+    expect(await init(ARGS, t.io), t.output()).toBe(INIT_EXIT.ok);
+
+    const env = t.env();
+    expect(t.tokens).toContain(env.POSTGRES_PASSWORD);
+    expect(env.DATABASE_URL).toBe(
+      `postgres://dispatch:${env.POSTGRES_PASSWORD!}@localhost:5432/dispatch`,
+    );
+    expect(t.output()).not.toContain(env.POSTGRES_PASSWORD);
+    expect(t.output()).toContain('POSTGRES_PASSWORD into .env');
+    // This process still holds the old .env's variables, which would win over the file.
+    const started = ran.filter(({ command }) => /compose up|db:migrate/.test(command));
+    expect(started).toHaveLength(3);
+    for (const { env: given } of started) {
+      expect(given).toMatchObject({
+        DATABASE_URL: env.DATABASE_URL,
+        POSTGRES_PASSWORD: env.POSTGRES_PASSWORD,
+        SIGNER_CONFIG: env.SIGNER_CONFIG,
+      });
+    }
+  });
+
+  it('stays the default when the volume exists, since Postgres would not take a new one', async () => {
+    const t = harness();
+    docker(t, [VOLUME]);
+
+    expect(await init(ARGS, t.io), t.output()).toBe(INIT_EXIT.ok);
+
+    expect(t.env().POSTGRES_PASSWORD).toBeUndefined();
+    expect(t.env().DATABASE_URL).toBe('postgres://dispatch:dispatch@localhost:5432/dispatch');
+    expect(t.output()).toContain('already has data');
+  });
+
+  it('is kept when .env has one', async () => {
+    const t = harness();
+    writeFileSync(path.join(t.root, '.env'), 'POSTGRES_PASSWORD=my-own_1\n');
+    docker(t, []);
+
+    expect(await init(ARGS, t.io), t.output()).toBe(INIT_EXIT.ok);
+
+    expect(t.env().POSTGRES_PASSWORD).toBe('my-own_1');
+    expect(t.env().DATABASE_URL).toBe('postgres://dispatch:my-own_1@localhost:5432/dispatch');
+  });
+
+  it('is refused, and nothing is written, when it would not fit in a URL', async () => {
+    const t = harness();
+    writeFileSync(path.join(t.root, '.env'), 'POSTGRES_PASSWORD=p@ss/word\n');
+    docker(t, []);
+
+    expect(await init(ARGS, t.io)).toBe(INIT_EXIT.cannotRun);
+
+    expect(t.output()).toContain('letters, digits');
+    expect(t.output()).not.toContain('p@ss/word');
+    expect(t.file('.env')).toBe('POSTGRES_PASSWORD=p@ss/word\n');
+  });
+});
+
+describe('a mainnet key', () => {
+  const MAINNET = [
+    '--yes',
+    '--chains',
+    'base',
+    '--base-network',
+    'mainnet',
+    '--confirm-mainnet',
+    '--base-signer',
+    'aws-kms',
+    '--base-key-ref',
+    'alias/payouts',
+    '--base-address',
+    '0x2222222222222222222222222222222222222222',
+    '--no-start',
+  ];
+
+  it('that pays by itself with no limit is called out, until its policy has one', async () => {
+    const t = harness();
+    expect(await init(MAINNET, t.io), t.output()).toBe(INIT_EXIT.ok);
+    expect(t.output()).toContain('pays from mainnet with no limit');
+
+    const [[address, entry]] = Object.entries(t.signerConfig()) as [
+      [string, ReturnType<typeof t.signerConfig>[string]],
+    ];
+    entry.policy.maxNativePerTransaction = '1000';
+    writeFileSync(
+      path.join(t.root, 'signer/local/signer.config.json'),
+      JSON.stringify({ [address]: entry }),
+    );
+    const before = t.output().length;
+    expect(await init(MAINNET, t.io), t.output()).toBe(INIT_EXIT.ok);
+    expect(t.output().slice(before)).not.toContain('with no limit');
+  });
+
+  it('that only proposes to a Safe is not', async () => {
+    const t = harness();
+    const code = await init([...MAINNET, '--base-sender', 'safe', '--base-safe', SAFE], t.io);
+    expect(code, t.output()).toBe(INIT_EXIT.ok);
+    expect(t.output()).not.toContain('with no limit');
+  });
+});
+
 describe('the senders file under Compose', () => {
   /** Compose and migrations succeed, and every service reports ready at once. */
   function composeUp(t: ReturnType<typeof harness>) {
