@@ -70,6 +70,14 @@ _Avoid_: Spending Limit (one limit on the chain, of which an Allowance may have 
 The Payments a caller's own system asked for, signed with a key neither the engine nor the Signer holds. One list becomes one Managed Dispatch, and its id is the Idempotency Key. A Signer key whose policy requires one pays only what a list says, once per id, so a compromised engine cannot pay anyone else (ADR-0070).
 _Avoid_: Voucher, Intent, Payment File, Authorization
 
+**Purchase**:
+One x402 payment. The Signer signs it, the seller's facilitator sends it, and the engine only tracks it. Never a Dispatch: the engine sends nothing. Built in the Signer only so far (ADR-0071).
+_Avoid_: x402 Dispatch, Order, Authorization
+
+**Signed Seller List**:
+The sellers a caller's own system lets a Sender buy from, each with a cap per payment and in total, signed with a key neither the engine nor the Signer holds. Unlike a Signed Payment List it names who may be paid, not each payment, because the price is only known when the seller answers (ADR-0071).
+_Avoid_: Allowance (a multisig's, on the chain), Budget, Mandate
+
 **Transaction**:
 One broadcastable, chain-native unit with its own hash/signature. Always written down, hash included, *before* it is sent (ADR-0041), so a crash or an ambiguous send can never lose track of one that may land. Its status is `PENDING`, `CONFIRMED`, `FAILED` or `ABANDONED`, or, for a Multisig Sender's Call, `UNPROPOSED` (claimed, in no Proposal yet) or `AWAITING_APPROVAL` (inside a Proposal), which hold no hash until the Proposal is executed (ADR-0054). A fee-bumped Call also has `REPLACED` versions (superseded, still watched) and `DROPPED` ones (another version settled the Call, or the version provably can never land: a Solana Call resubmitted after its blockhash expired, ADR-0042, or a Base Call sent again after another sender took its nonce, ADR-0064). Those two are never a Call's reported status.
 

@@ -4,6 +4,7 @@ import { createBackends } from './backends/index.js';
 import { createEvmReader, createSolanaReader } from './chain-reader.js';
 import { lookupKey, parseSignerConfig, type SignerConfig } from './config.js';
 import { PaymentRecord } from './payment-record.js';
+import { Purchases } from './purchases.js';
 import { createSignerServer, type Keyring, type KeyringEntry } from './server.js';
 import { SignedPayments } from './signed-payments.js';
 
@@ -57,13 +58,17 @@ async function verifiedKeyring(config: SignerConfig, env: Env): Promise<Keyring>
 
 /**
  * ADR-0070: what a key with `requireSignedPayments` needs besides its policy:
- * a file to remember what it signed, and its own view of its chain.
+ * a file to remember what it signed, and its own view of its chain. The same
+ * file holds what was bought: `allowSignedSellers` needs that rule too (ADR-0071).
  */
-function signedPaymentsFor(config: SignerConfig, env: Env): SignedPayments | undefined {
+function signedListsFor(
+  config: SignerConfig,
+  env: Env,
+): { signedPayments?: SignedPayments; purchases?: Purchases } {
   const curves = new Set(
     [...config.values()].filter((e) => e.policy?.requireSignedPayments).map((e) => e.curve),
   );
-  if (curves.size === 0) return undefined;
+  if (curves.size === 0) return {};
   const need = (name: string, what: string): string => {
     const value = env[name];
     if (value === undefined || value === '') {
@@ -77,14 +82,18 @@ function signedPaymentsFor(config: SignerConfig, env: Env): SignedPayments | und
   const solanaUrl = curves.has('ed25519')
     ? need('SIGNER_SOLANA_RPC_URL', "a Solana RPC URL, from another provider than the engine's")
     : undefined;
-  return new SignedPayments({
-    record: new PaymentRecord(
-      need('SIGNER_RECORD', 'the file where the Signer records every payment it signed for'),
-    ),
-    evm: evmUrl === undefined ? undefined : createEvmReader(evmUrl),
-    solana: solanaUrl === undefined ? undefined : createSolanaReader(solanaUrl),
-    onError: (message) => console.error(message),
-  });
+  const record = new PaymentRecord(
+    need('SIGNER_RECORD', 'the file where the Signer records every payment it signed for'),
+  );
+  return {
+    signedPayments: new SignedPayments({
+      record,
+      evm: evmUrl === undefined ? undefined : createEvmReader(evmUrl),
+      solana: solanaUrl === undefined ? undefined : createSolanaReader(solanaUrl),
+      onError: (message) => console.error(message),
+    }),
+    purchases: new Purchases({ record }),
+  };
 }
 
 /**
@@ -105,7 +114,7 @@ export async function buildSigner(env: Env, audit?: (line: string) => void) {
   return createSignerServer({
     keyring,
     authToken: env.SIGNER_AUTH_TOKEN ?? '',
-    signedPayments: signedPaymentsFor(config, env),
+    ...signedListsFor(config, env),
     ...(audit ? { audit } : {}),
   });
 }

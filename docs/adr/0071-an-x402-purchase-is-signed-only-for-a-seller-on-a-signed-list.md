@@ -1,6 +1,6 @@
 # An x402 purchase is signed only for a seller on a signed list
 
-Accepted 2026-12-25, not built yet: the ADRs it amends get their notes with the code. Amends ADR-0046 and ADR-0070 (the Signer signs a payment that is not a transaction, and remembers totals), ADR-0055 (what it reports) and ADR-0068 (what the Funding Check subtracts). Keeps ADR-0052 and ADR-0059. Spec: `.scratch/x402-purchases/spec.md`.
+Accepted 2026-12-25. The Signer's part is built and the engine's is not: ADR-0068 gets its note with that. Amends ADR-0046 and ADR-0070 (the Signer signs a payment that is not a transaction, and remembers totals), ADR-0055 (what it reports) and ADR-0068 (what the Funding Check subtracts). Keeps ADR-0052 and ADR-0059. Spec: `.scratch/x402-purchases/spec.md`.
 
 With x402 a seller answers a request with a price, and the buyer answers with a signature that lets the seller take exactly that amount. On Base it is an EIP-3009 `TransferWithAuthorization` for USDC, which the seller's facilitator sends and pays gas for. Dispatch cannot do this today: the Signer signs whole transactions and Safe transactions, and the engine never gives a signature back.
 

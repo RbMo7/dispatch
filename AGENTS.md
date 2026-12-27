@@ -77,9 +77,9 @@ The chain engine, through PR #108:
 
 `.scratch/signed-payments/spec.md`; ADR-0070. A key with `requireSignedPayments` in its Signer policy pays only from a list of payments the caller's own system signed, once each, so a compromised engine cannot pay a stranger. The Signer keeps a record (`SIGNER_RECORD`, `node:sqlite`) and reads each chain through its own RPC. `POST /v1/dispatch` takes the list as `signedPayments` in place of `items`. Off by default. Rows 17 and 18 of `scripts/flows/` ran it live, the second as an attacker with the Signer's token, and rows 15 and 16 ran again with the rule on the allowance keys (`FLOWS_SIGNED_ALLOWANCE=1`).
 
-### Planned, not built
+### Partly built
 
-- Paying for x402 APIs: `.scratch/x402-purchases/spec.md`; ADR-0071. A key signs an x402 purchase only for a seller on a list the caller's own system signed, within that list's caps. USDC on Base first.
+- Paying for x402 APIs: `.scratch/x402-purchases/spec.md`; ADR-0071. A key signs an x402 purchase only for a seller on a list the caller's own system signed, within that list's caps. USDC on Base first. The Signer's part is built (#201): `allowSignedSellers` in a policy, and `kind: "purchase"` on `POST /sign`. The engine never asks for one yet (#202 to #204).
 
 ### Unproven
 

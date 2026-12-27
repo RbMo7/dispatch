@@ -2,6 +2,8 @@
 
 Accepted 2026-12-23. Amends ADR-0002 (the Signer has no connection to a chain), ADR-0046 (its policy covers one transaction and keeps no state) and ADR-0055 (what it reports). Spec: `.scratch/signed-payments/spec.md`.
 
+Amended by ADR-0071 (the record also holds x402 purchases and what each seller list has spent).
+
 ADR-0046 lets the Signer refuse a transaction that breaks a limit. Inside the limits it cannot tell a payment the company asked for from one a compromised engine made up, and it signs both. The engine is the most exposed part: it takes requests, reads the database and builds the bytes. In September 2026 Bitget lost about $387.5M to an attack of this kind, with no key stolen.
 
 ## Decision

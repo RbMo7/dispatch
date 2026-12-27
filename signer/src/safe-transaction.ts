@@ -150,11 +150,11 @@ export function safeTransactionDigest(tx: SafeTransaction): Uint8Array {
 }
 
 /**
- * The wire signature of a Safe transaction: a backend's `r || s || recovery`
- * with the recovery bit (0 or 1) turned into Safe's `v` of 27 or 28. The
- * Transaction Service rejects a raw 0 or 1.
+ * The wire signature of typed data: a backend's `r || s || recovery` with the
+ * recovery bit (0 or 1) turned into a `v` of 27 or 28. Safe's Transaction
+ * Service rejects a raw 0 or 1, and so does USDC (ADR-0071).
  */
-export function safeSignature(backendSignature: Uint8Array): Uint8Array {
+export function typedDataSignature(backendSignature: Uint8Array): Uint8Array {
   const recovery = backendSignature[64];
   if (backendSignature.length !== 65 || (recovery !== 0 && recovery !== 1)) {
     throw new Error('expected a 65-byte secp256k1 signature ending in a recovery bit of 0 or 1');

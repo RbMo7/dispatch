@@ -182,6 +182,7 @@ A policy is optional, but an address without one is signed for unconditionally, 
 - `allowedRecipients` (only with `allowSpendingLimit`). The only addresses such a payment may go to. On Solana these are wallets, not token accounts. It does not restrict proposals, which the Approvers check.
 - `maxFeePerTransaction`. The most one transaction may cost the key in network fees, in wei or lamports. A transaction that could cost more is refused.
 - `requireSignedPayments` (needs `maxFeePerTransaction`). Pays only from a list of payments your own system signed, once each. It holds the public keys whose signatures count. [Pay only from signed lists](#pay-only-from-signed-lists) sets it up.
+- `allowSignedSellers` (Base only, needs `requireSignedPayments`, not with `allowedSafe`). Lets the key pay x402 sellers, but only those on a list your own system signed, and within that list's caps. Without it a key signs no such purchase, even a key with no policy. [Buy only from signed sellers](#buy-only-from-signed-sellers) sets it up.
 
 A misspelled rule, a bad address, or a bad amount stops the Signer at startup. Before you write a policy, know where it can surprise you:
 
@@ -189,7 +190,7 @@ A misspelled rule, a bad address, or a bad amount stops the Signer at startup. B
 - **A Bulk Call needs its aggregator and every item's target listed.** On Base, the aggregator contract and each call inside it must be in `allowedDestinations`.
 - **Bulk Call ERC-20 items count against the Sender's token cap.** They spend the aggregator's balance, not the Sender's, but the Signer sums every ERC-20 `transfer` in the transaction.
 - **Caps apply per transaction, so they cap a whole bundle.** The engine bundles several Payments into one transaction (one Bulk Call chunk on Base, up to a full message on Solana). A bundle whose total is over the cap is refused, even when each Payment is under it.
-- **Nothing in the Signer limits totals across transactions.** It has no daily cap. A compromised engine can still send many transactions that are each within the policy. Keep only what you need in each Sender. For a cap per day that the chain enforces, use a Multisig Sender with an [allowance](./multisig.md#pay-within-an-allowance).
+- **Nothing in the Signer limits totals across transactions.** It has no daily cap. Only purchases have a total, set by each [seller list](#buy-only-from-signed-sellers). A compromised engine can still send many transactions that are each within the policy. Keep only what you need in each Sender. For a cap per day that the chain enforces, use a Multisig Sender with an [allowance](./multisig.md#pay-within-an-allowance).
 - **On Solana, `allowedDestinations` doesn't restrict recipients.** It lists programs. Cap the amounts to limit how much leaves, or pay only from signed lists.
 - **What the Signer can't read, it refuses.** With a policy set, it refuses bytes it can't decode, such as an unknown transaction type or malformed calldata. It also refuses any call to a capped token that it can't count, such as `approve`. The refusal names what it couldn't read.
 - **An allowed contract is trusted with whatever it does next.** The Signer reads the transaction's own call and every call inside `aggregate3Value`. Whatever a listed contract does after that, the policy never sees. List only contracts you trust that far.
@@ -240,6 +241,36 @@ Look after these:
 - **The clock.** The Signer decides whether a list has expired by its own clock. Keep the host's time synchronized.
 - **A restored database.** After you restore the engine's database from a backup, it may not know about payments it already sent. The Signer still does, and does not sign them again. Such an item ends `abandoned` with `ALREADY_SENT`, or `failed` if the Sender no longer covers it. Check the chain or the Signer's audit log before anyone signs those payments under a new id.
 - **Replacing the public key.** List the old and the new key together, move the other system to the new one, then remove the old one. Restart the Signer after each change. The API learns of it within five minutes.
+
+### Buy only from signed sellers
+
+An API that takes [x402](https://www.x402.org) payments answers a request with a price. The buyer answers with a signature that lets the seller take exactly that much USDC. The seller's side sends the transaction and pays the gas.
+
+The price is not known in advance, so a list of payments cannot cover it. Your system signs a list of sellers instead: who may be paid, the most for one payment, and the most in total. With `allowSignedSellers` the Signer signs a purchase only for a seller on such a list. A hacked engine, or a tricked agent, cannot pay anyone else. It can still spend what is left of the totals with the listed sellers.
+
+The engine does not ask for purchases yet, so for now the rule is only of use to a caller of the Signer's own API. [`signer/README.md`](../../signer/README.md#purchases) has the request, the list's format and every check.
+
+1. Give purchases a Base Sender of their own, and keep little USDC in it. It needs no ETH to buy.
+2. Set up that key to [pay only from signed lists](#pay-only-from-signed-lists). Without that rule, a hacked engine could skip the list of sellers and send an ordinary transfer, so the Signer refuses to start.
+3. Add the public key whose lists of sellers count. It can be the same key or another:
+
+   ```json
+   {
+     "chainIds": [8453],
+     "requireSignedPayments": ["MCowBQYDK2VwAyEA…"],
+     "maxFeePerTransaction": "1000000000000000",
+     "allowSignedSellers": ["MCowBQYDK2VwAyEA…"]
+   }
+   ```
+
+4. Restart the Signer.
+
+Know these before you turn it on:
+
+- **Totals count what was signed.** An amount the seller never took stays spent until you sign a new list.
+- **Valid lists add up.** Two lists that name one seller allow both totals. A list cannot be withdrawn before it expires, so keep the expiry short, or remove its key from the policy and restart the Signer.
+- **The record holds the totals.** Run one Signer per key here too: two Signers with a record each would each allow the full total. If the file is lost, the Signer refuses every list signed before it started a new one. Sign the sellers again under a new id, with what is left of each total.
+- **Only USDC on Base and Base Sepolia.** `allowedDestinations`, if you set it, must list the USDC contract.
 
 ## 5. Create the bearer token
 
@@ -354,7 +385,7 @@ curl -s "http://dispatch-signer:8421/keys/0x1Dd9661FAb2d82731E033c21C46BA009633b
 {"address":"0x1Dd9661FAb2d82731E033c21C46BA009633bf558","curve":"secp256k1"}
 ```
 
-The answer carries only `address`, `curve`, `chainIds`, `allowedSafe`, `allowedMultisig`, `allowSpendingLimit`, `allowedRecipients`, `maxFeePerTransaction` and `requireSignedPayments`, each present only when the policy sets it. Never a key, a key reference, or any other part of the policy (destinations, amount caps, MultiSend lists). EVM addresses come back lowercase, as the policy stores them. A wrong token is `401`. An address the config doesn't hold is `404 no key for address …`. A Signer too old to have this route answers `404 not found` for it, and the engine refuses to start against it: upgrade the Signer. This check guards against a misconfigured policy. It does not defend against a compromised Signer, which could report anything. The real control is the Signer refusing at `/sign`.
+The answer carries only `address`, `curve`, `chainIds`, `allowedSafe`, `allowedMultisig`, `allowSpendingLimit`, `allowedRecipients`, `maxFeePerTransaction`, `requireSignedPayments` and `allowSignedSellers`, each present only when the policy sets it. Never a key, a key reference, or any other part of the policy (destinations, amount caps, MultiSend lists). EVM addresses come back lowercase, as the policy stores them. A wrong token is `401`. An address the config doesn't hold is `404 no key for address …`. A Signer too old to have this route answers `404 not found` for it, and the engine refuses to start against it: upgrade the Signer. This check guards against a misconfigured policy. It does not defend against a compromised Signer, which could report anything. The real control is the Signer refusing at `/sign`.
 
 ## 9. Read the audit log
 
@@ -372,6 +403,7 @@ Each line has these fields. A field the request didn't carry is left out.
 - `transactionId`. Present only when `decision` is `signed`. On Base, the hash of the signed transaction. On Solana, the transaction's signature in base58.
 - `kind`, `safe` and `safeNonce`. Only on a request to sign a Safe transaction: `"safeTransaction"`, the Safe's address, and the transaction's nonce. On a `signed` line, `transactionId` is then the Safe transaction hash. A pin read has `kind: "policy-read"` and the address.
 - `paymentLists`. On a payment from signed lists: each list's `id`, and which of its `items` the transaction pays, counted from 0.
+- `purchase`. Only on a purchase, with `kind: "purchase"`: its `id`, `network`, `payTo`, `asset` and `amount`. A `signed` line adds `sellerList`, the id of the list. There is no `transactionId`, since the seller's side makes the transaction.
 - `decision`. One of the seven below.
 - `status`. The HTTP status the Signer answered with.
 - `reason`. Why it didn't sign: the policy's reason for `refused`, or the error otherwise.
@@ -421,7 +453,7 @@ For a payment from a signed list, `not signed yet; asked for again later` in the
 
 ## Signing a Safe transaction
 
-A second request kind, for a deployment whose Sender is a Safe, asks the Signer to sign a Safe transaction instead of a chain transaction. Nothing else about `POST /sign` changes: a request without `kind` is the ordinary one above, and any other `kind` is `400`. The engine sends it only in Safe mode.
+A second request kind, for a deployment whose Sender is a Safe, asks the Signer to sign a Safe transaction instead of a chain transaction. Nothing else about `POST /sign` changes: a request without `kind` is the ordinary one above, a [purchase](#buy-only-from-signed-sellers) has its own, and any other `kind` is `400`. The engine sends it only in Safe mode.
 
 ```json
 {

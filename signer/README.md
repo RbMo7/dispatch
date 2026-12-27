@@ -11,7 +11,7 @@ Environment variables:
 - `SIGNER_AUTH_TOKEN` (required). The bearer token the engine sends. The Signer refuses to start without one.
 - `SIGNER_CONFIG` (required). The path to a JSON file mapping each address to where its key lives.
 - `PORT`. Defaults to 8421.
-- `SIGNER_RECORD`, `SIGNER_BASE_RPC_URL` and `SIGNER_SOLANA_RPC_URL`. Needed only when a policy has [`requireSignedPayments`](#signed-payment-lists): the SQLite file of what was signed, and the Signer's own RPC URL for each chain such a key is on.
+- `SIGNER_RECORD`, `SIGNER_BASE_RPC_URL` and `SIGNER_SOLANA_RPC_URL`. Needed only when a policy has [`requireSignedPayments`](#signed-payment-lists): the SQLite file of what was signed, [purchases](#purchases) included, and the Signer's own RPC URL for each chain such a key is on.
 - Each backend's own variables, below. Only the backends `SIGNER_CONFIG` names are built, so an unused backend needs none of its variables.
 
 `SIGNER_CONFIG` maps each address to a curve, a backend and a `keyRef` naming the key inside that backend:
@@ -37,9 +37,9 @@ Every request is audited as one JSON line on stdout. A signed request has `decis
 
 ## Policy
 
-`GET /keys/{address}/policy`, with the same bearer token, reports what an address is pinned to: `{ address, curve, chainIds?, allowedSafe?, allowedMultisig?, allowSpendingLimit?, allowedRecipients?, maxFeePerTransaction?, requireSignedPayments? }`, each only when the policy sets it, and nothing else (no key, key reference, destinations or amount caps). EVM pins come back lowercase. `401` for a wrong token, `404 no key for address …` for an address the config doesn't hold. The engine reads it at startup for a Multisig Sender and refuses to start unless the pin matches (ADR-0055). See [`docs/self-hosting/signer.md`](../docs/self-hosting/signer.md#reading-a-keys-pins).
+`GET /keys/{address}/policy`, with the same bearer token, reports what an address is pinned to: `{ address, curve, chainIds?, allowedSafe?, allowedMultisig?, allowSpendingLimit?, allowedRecipients?, maxFeePerTransaction?, requireSignedPayments?, allowSignedSellers? }`, each only when the policy sets it, and nothing else (no key, key reference, destinations or amount caps). EVM pins come back lowercase. `401` for a wrong token, `404 no key for address …` for an address the config doesn't hold. The engine reads it at startup for a Multisig Sender and refuses to start unless the pin matches (ADR-0055). See [`docs/self-hosting/signer.md`](../docs/self-hosting/signer.md#reading-a-keys-pins).
 
-An address may carry a `policy`. The Signer then decodes each transaction before signing it and refuses one that breaks a rule, with `403 { "error": "policy refused", "reason": "..." }`. The engine reports that as `SIGNER_REFUSED`, with the reason in the message, and never retries it. The audit line records the decision as `refused`, with the same reason. An address without a policy is signed for unconditionally, though still only for a caller with the bearer token.
+An address may carry a `policy`. The Signer then decodes each transaction before signing it and refuses one that breaks a rule, with `403 { "error": "policy refused", "reason": "..." }`. The engine reports that as `SIGNER_REFUSED`, with the reason in the message, and never retries it. The audit line records the decision as `refused`, with the same reason. An address without a policy is signed for unconditionally, though still only for a caller with the bearer token. The exception is a [purchase](#purchases), which it always refuses.
 
 Every rule is optional, and each is checked on its own. Amounts are decimal strings in base units (wei or lamports, or the token's smallest unit), since JSON numbers can't hold them exactly. An unknown rule, a bad address or a bad amount stops the Signer at startup, so a misspelled rule never goes silently unenforced.
 
@@ -105,6 +105,7 @@ A Solana Sender that may use no program beyond the default ones, up to 1 SOL and
   - EVM. Gas limit times `maxFeePerGas`, or `gasPrice`. Base's L1 data fee comes on top and is not counted.
   - Solana. 5,000 lamports per required signature, plus the priority fee: the compute-unit price times the unit limit, or times 1,400,000 when the message sets no limit. Rent for new accounts is not counted.
 - `requireSignedPayments` (needs `maxFeePerTransaction`; ADR-0070). A non-empty list of Ed25519 public keys, each the base64 of its SubjectPublicKeyInfo. The key then signs only payments from a list signed by one of them, as below.
+- `allowSignedSellers` (EVM only, needs `requireSignedPayments`, not with `allowedSafe`; ADR-0071). A non-empty list of public keys, written the same way. The key then also signs [purchases](#purchases) from the sellers on a list signed by one of them.
 
 ### Signed payment lists
 
@@ -129,9 +130,70 @@ A list that breaks these rules is a `403`, as for any rule. Two answers are a `4
 
 Entries are kept until 30 days after their list expires. If the file is missing at startup, the Signer makes a new one and refuses every list issued before that moment.
 
+### Purchases
+
+An x402 seller is paid with a signature, not a transaction: an EIP-3009 `TransferWithAuthorization` that lets it take one exact amount of USDC. `POST /sign` signs one with `kind: "purchase"`:
+
+```json
+{
+  "kind": "purchase",
+  "chain": "base",
+  "curve": "secp256k1",
+  "address": "0x1Dd9661FAb2d82731E033c21C46BA009633bf558",
+  "purchase": {
+    "id": "5f0c1e0a-7f0e-4c53-9b1c-2a8a1d0f6b3e",
+    "network": "eip155:8453",
+    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    "payTo": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
+    "amount": "10000",
+    "validBefore": 1798243200,
+    "sellerList": "<compact JWS>"
+  }
+}
+```
+
+The answer is `{ "signature": "<base64>" }`, 65 bytes with a `v` of 27 or 28. A missing or malformed field is a `400`.
+
+The seller list is a compact JWS over Ed25519 with the header `{ "alg": "EdDSA", "typ": "dispatch-sellers+jwt" }`. It is a different `typ` from a payment list's, so neither passes for the other. Its claims:
+
+```json
+{
+  "jti": "sellers-2026-12",
+  "iat": 1798156800,
+  "exp": 1798761600,
+  "network": "eip155:8453",
+  "sender": "0x1Dd9661FAb2d82731E033c21C46BA009633bf558",
+  "sellers": [
+    {
+      "name": "Weather API",
+      "payTo": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
+      "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "maxPerPayment": "10000",
+      "maxTotal": "5000000"
+    }
+  ]
+}
+```
+
+`name` is for people and is not checked. The Signer signs only when all of this holds:
+
+- The key's policy has `allowSignedSellers`, and one of its keys signed the list.
+- The list is for this network and this Sender, is not expired, and is valid for 30 days at most. An id never stands for two different sets of sellers or caps.
+- The list names the seller for this token, the amount is at most `maxPerPayment`, and everything signed for that seller from this list, this purchase included, is at most `maxTotal`. The total counts what was signed, whether or not the seller took it.
+- The purchase id was not used for another purchase. The same purchase can be signed again, and counts once.
+- `validBefore`, from when the seller can no longer take the money, is in the future and at most an hour ahead.
+- The token is USDC on Base (`eip155:8453`) or Base Sepolia (`eip155:84532`). The Signer has the EIP-712 name and version of both built in, and takes neither from the request.
+- `chainIds`, `allowedDestinations` (the token's contract) and `maxTokenPerTransaction` allow it. `maxFeePerTransaction` does not apply, since the seller's side pays the gas.
+
+Anything else is a `403`. There is no `409`, and the Signer does not read the chain. It sets the authorization's nonce to `keccak256("dispatch-purchase " + id)`, and USDC takes each nonce once per payer, so a purchase is paid at most once however often it is signed. `validAfter` is always 0. Use a random id: the nonce is public, so anyone who guesses an id can confirm it on the chain.
+
+Purchases are kept in `SIGNER_RECORD` until 30 days after their list expires, and written before the signature is returned.
+
+### Limits
+
 With a policy set, a transaction the Signer can't read is refused, and the reason names what it couldn't read: bytes that aren't a transaction, an EVM transaction type other than legacy, EIP-2930 or EIP-1559, malformed `aggregate3Value` or `transfer` calldata, System instruction data that doesn't parse, or a Solana message with bytes left over after decoding. An empty `policy: {}` has no rules, but still refuses what it can't read.
 
-Limits are per transaction only. The engine bundles several Payments into one transaction (one Bulk Call chunk on Base, up to a full message on Solana), so a cap applies to a whole bundle, and a batch larger than the cap is refused. A limit across transactions, such as a daily cap, is out of scope; the one thing the Signer remembers is which signed payments it has signed.
+Limits are per transaction only. The engine bundles several Payments into one transaction (one Bulk Call chunk on Base, up to a full message on Solana), so a cap applies to a whole bundle, and a batch larger than the cap is refused. A limit across transactions, such as a daily cap, is out of scope for them. The Signer remembers only which signed payments it has signed, and how much each seller list has spent.
 
 An allowed destination is trusted with whatever it does next. The Signer looks inside `aggregate3Value` and refuses Multicall3's other batch functions (`aggregate`, `aggregate3`, `tryAggregate`, `blockAndAggregate`, `tryBlockAndAggregate`) whenever a policy is set, since their inner calls go unread. Any other function of a listed contract can still make calls the policy never sees, so list only contracts you trust that far.
 

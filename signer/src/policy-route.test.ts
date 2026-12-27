@@ -20,9 +20,13 @@ const withAllowance = new PublicKey(randomBytes(32)).toBase58();
 const recipient = new PublicKey(randomBytes(32)).toBase58();
 const multisig = new PublicKey(randomBytes(32)).toBase58();
 const paysFromLists = new PublicKey(randomBytes(32)).toBase58();
-const listKey = generateKeyPairSync('ed25519')
-  .publicKey.export({ format: 'der', type: 'spki' })
-  .toString('base64');
+const buysFromSellers = privateKeyToAccount(toHex(randomBytes(32))).address;
+const newListKey = () =>
+  generateKeyPairSync('ed25519')
+    .publicKey.export({ format: 'der', type: 'spki' })
+    .toString('base64');
+const listKey = newListKey();
+const sellerKeys = [newListKey(), newListKey()].sort();
 const safe = privateKeyToAccount(toHex(randomBytes(32))).address;
 
 /** A backend that must never be asked to sign: reading a policy is not a signature. */
@@ -71,6 +75,16 @@ const keyring: Keyring = new Map(
         backend: 'keyfile',
         keyRef: SEED_MARKER,
         policy: { requireSignedPayments: [listKey], maxFeePerTransaction: '10000' },
+      },
+      [buysFromSellers]: {
+        curve: 'secp256k1',
+        backend: 'keyfile',
+        keyRef: SEED_MARKER,
+        policy: {
+          requireSignedPayments: [listKey],
+          maxFeePerTransaction: '10000',
+          allowSignedSellers: [...sellerKeys].reverse(),
+        },
       },
     }).values(),
   ].map((entry) => [lookupKey(entry.curve, entry.address), { entry, backend }]),
@@ -148,6 +162,16 @@ describe('GET /keys/{address}/policy (ADR-0055)', () => {
       curve: 'ed25519',
       maxFeePerTransaction: '10000',
       requireSignedPayments: [listKey],
+    });
+  });
+
+  it('says whose signature a seller list needs, in one order (ADR-0071)', async () => {
+    expect(await (await read(buysFromSellers)).json()).toEqual({
+      address: buysFromSellers,
+      curve: 'secp256k1',
+      maxFeePerTransaction: '10000',
+      requireSignedPayments: [listKey],
+      allowSignedSellers: sellerKeys,
     });
   });
 
