@@ -7,6 +7,7 @@ import {
   index,
   integer,
   jsonb,
+  numeric,
   pgTable,
   primaryKey,
   text,
@@ -26,6 +27,7 @@ import type {
   CommittedAmounts,
   ExpectedTotals,
 } from '../domain/proposal.js';
+import type { PurchaseStatus } from '../domain/purchase.js';
 import type { Fix } from '../setup/check.js';
 import type { SignerPins } from '../signer/client.js';
 
@@ -475,4 +477,47 @@ export const rejectedRequests = pgTable(
     body: jsonb('body'),
   },
   (table) => [index('rejected_requests_at_id_idx').on(table.at, table.id)],
+);
+
+/** ADR-0071: one row per x402 purchase. A trigger (migration 0031) notifies the worker of each new one. */
+export const purchases = pgTable(
+  'purchases',
+  {
+    /** The caller's Idempotency-Key, which the payment's nonce is made from. */
+    id: text('id').primaryKey(),
+    chain: text('chain').notNull(),
+    senderAddress: text('sender_address').notNull(),
+    status: text('status').notNull().default('queued').$type<PurchaseStatus>(),
+    network: text('network').notNull(),
+    asset: text('asset').notNull(),
+    payTo: text('pay_to').notNull(),
+    amount: numeric('amount', { precision: 78, scale: 0 }).notNull(),
+    maxTimeoutSeconds: integer('max_timeout_seconds').notNull(),
+    sellerList: text('seller_list').notNull(),
+    resource: text('resource'),
+    validBefore: timestamp('valid_before', { withTimezone: true }),
+    /** Only while `signed`: whoever reads it can claim what was bought. */
+    signature: text('signature'),
+    askedAtBlock: numeric('asked_at_block', { precision: 78, scale: 0 }),
+    transactionHash: text('transaction_hash'),
+    error: jsonb('error').$type<DispatchError | null>(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow()
+      .$defaultFn(engineClock),
+    signedAt: timestamp('signed_at', { withTimezone: true }),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    /** When the worker last asked the chain about it: what `listSigned` rotates on. */
+    lastCheckedAt: timestamp('last_checked_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('purchases_created_at_id_idx').on(table.createdAt, table.id),
+    index('purchases_open_idx')
+      .on(table.chain, table.senderAddress)
+      .where(sql`${table.status} IN ('queued', 'signed')`),
+    check(
+      'purchases_signature_while_signed',
+      sql`(${table.status} = 'signed') = (${table.signature} IS NOT NULL)`,
+    ),
+  ],
 );

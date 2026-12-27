@@ -5,6 +5,7 @@ import type { Curve } from '../domain/curve.js';
 import type { DispatchError, DispatchErrorCode } from '../domain/errors.js';
 import { err, ok, type Result } from '../domain/result.js';
 import { DEFAULT_RPC_TIMEOUT_MS } from '../rpc-timeout.js';
+import { purchaseDigest, type PurchaseRequest } from './purchase.js';
 import { safeTransactionHash, type SafeTransaction } from './safe-transaction.js';
 
 export type SafeSignRequest = {
@@ -46,6 +47,8 @@ export type SignerPins = {
   maxFeePerTransaction?: string;
   /** ADR-0070: the key pays only from a payment list signed by one of these public keys. */
   requireSignedPayments?: string[];
+  /** ADR-0071: the key signs x402 purchases from sellers on a list signed by one of these public keys. */
+  allowSignedSellers?: string[];
 };
 
 /**
@@ -133,33 +136,43 @@ export class SignerClient {
       safeTransaction: request.safeTransaction,
     });
     if (!signed.ok) return signed;
-
-    const signature: Hex = `0x${Buffer.from(signed.value.signature, 'base64').toString('hex')}`;
-    const hash = safeTransactionHash(request.safeTransaction);
-    const wrong = (message: string, chainDetail?: unknown): Result<Hex, DispatchError> =>
-      err({ code: 'SIGNER_UNREACHABLE', message, chainDetail });
-    // Anything but 27/28 is a signature the Transaction Service would reject.
-    if (size(signature) !== 65 || ![27, 28].includes(hexToNumber(slice(signature, 64)))) {
-      return wrong(
-        'signer returned a Safe signature that is not 65 bytes r || s || v with v 27 or 28',
-      );
-    }
-    let recovered: Address;
-    try {
-      recovered = await recoverAddress({ hash, signature });
-    } catch (cause) {
-      return wrong(
-        'signer returned a signature that recovers to no address',
-        cause instanceof Error ? cause.message : cause,
-      );
-    }
-    if (recovered.toLowerCase() !== request.address.toLowerCase()) {
-      return wrong(`signer returned a signature for ${recovered}, expected ${request.address}`);
-    }
-    return ok(signature);
+    return typedDataSignature(
+      signed.value,
+      safeTransactionHash(request.safeTransaction),
+      request.address,
+    );
   }
 
-  private async post(payload: unknown): Promise<Result<SignResponse, DispatchError>> {
+  /**
+   * ADR-0071: the Signer signs an x402 purchase's payment itself, from the
+   * fields. Checked like a Safe transaction's signature before it is returned.
+   */
+  async signPurchase(
+    address: Address,
+    purchase: PurchaseRequest,
+  ): Promise<Result<Hex, DispatchError>> {
+    const digest = purchaseDigest(purchase, address);
+    if (!digest) {
+      return err({
+        code: 'UNSUPPORTED_PURCHASE',
+        message: `no purchase is signed in ${purchase.asset} on ${purchase.network}`,
+      });
+    }
+    const signed = await this.post(
+      { kind: 'purchase', chain: 'base', curve: 'secp256k1', address, purchase },
+      (error) =>
+        error.startsWith('unsupported kind')
+          ? 'this Signer is too old to sign purchases: upgrade it'
+          : `signer refused: ${error}`,
+    );
+    return signed.ok ? typedDataSignature(signed.value, digest, address) : signed;
+  }
+
+  /** `badRequest`: how to word the Signer's own 400 as a refusal. Without it, a 400 is the Signer being unusable. */
+  private async post(
+    payload: unknown,
+    badRequest?: (error: string) => string,
+  ): Promise<Result<SignResponse, DispatchError>> {
     let response: Response;
     try {
       response = await fetch(new URL('/sign', this.signerUrl), {
@@ -179,7 +192,7 @@ export class SignerClient {
       });
     }
 
-    if (!response.ok) return err(await signerFailure(response));
+    if (!response.ok) return err(await signerFailure(response, badRequest));
 
     let body: SignResponse;
     try {
@@ -211,8 +224,15 @@ const PAYMENT_ANSWERS: ReadonlyMap<string, DispatchErrorCode> = new Map([
  * WAF in front of it, so it joins 401, 5xx and the rest as the Signer
  * being unusable, which the caller may retry.
  */
-async function signerFailure(response: Response): Promise<DispatchError> {
+async function signerFailure(
+  response: Response,
+  badRequest?: (error: string) => string,
+): Promise<DispatchError> {
   const text = await response.text().catch(() => undefined);
+  if (badRequest && response.status === 400) {
+    const error = parseError(text);
+    if (error !== undefined) return { code: 'SIGNER_REFUSED', message: badRequest(error) };
+  }
   const refusal = response.status === 403 ? parseRefusal(text) : undefined;
   if (refusal) {
     return {
@@ -229,6 +249,47 @@ async function signerFailure(response: Response): Promise<DispatchError> {
     message: `signer responded with ${response.status}`,
     chainDetail: text,
   };
+}
+
+/**
+ * A 65-byte EIP-712 signature as 0x-hex `r || s || v`, once it recovers to
+ * `address` over the digest the engine computed itself. The messages never
+ * carry the signature: one for a purchase can be spent by whoever reads it.
+ */
+async function typedDataSignature(
+  signed: SignResponse,
+  digest: Hex,
+  address: Address,
+): Promise<Result<Hex, DispatchError>> {
+  const signature: Hex = `0x${Buffer.from(signed.signature, 'base64').toString('hex')}`;
+  const wrong = (message: string, chainDetail?: unknown): Result<Hex, DispatchError> =>
+    err({ code: 'SIGNER_UNREACHABLE', message, chainDetail });
+  // Anything but 27/28 is a signature the Safe Transaction Service and USDC would reject.
+  if (size(signature) !== 65 || ![27, 28].includes(hexToNumber(slice(signature, 64)))) {
+    return wrong('signer returned a signature that is not 65 bytes r || s || v with v 27 or 28');
+  }
+  let recovered: Address;
+  try {
+    recovered = await recoverAddress({ hash: digest, signature });
+  } catch (cause) {
+    return wrong(
+      'signer returned a signature that recovers to no address',
+      cause instanceof Error ? cause.message : cause,
+    );
+  }
+  if (recovered.toLowerCase() !== address.toLowerCase()) {
+    return wrong(`signer returned a signature for ${recovered}, expected ${address}`);
+  }
+  return ok(signature);
+}
+
+function parseError(text: string | undefined): string | undefined {
+  try {
+    const { error } = JSON.parse(text ?? '') as { error?: unknown };
+    return typeof error === 'string' ? error : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseRefusal(text: string | undefined): { error: string; reason: string } | undefined {
@@ -265,6 +326,7 @@ function parsePins(text: string): SignerPins | undefined {
     allowedRecipients,
     maxFeePerTransaction,
     requireSignedPayments,
+    allowSignedSellers,
   } = body as Record<string, unknown>;
   if (typeof address !== 'string' || (curve !== 'secp256k1' && curve !== 'ed25519'))
     return undefined;
@@ -278,6 +340,7 @@ function parsePins(text: string): SignerPins | undefined {
   if (allowedMultisig !== undefined && typeof allowedMultisig !== 'string') return undefined;
   if (allowedRecipients !== undefined && !isStrings(allowedRecipients)) return undefined;
   if (requireSignedPayments !== undefined && !isStrings(requireSignedPayments)) return undefined;
+  if (allowSignedSellers !== undefined && !isStrings(allowSignedSellers)) return undefined;
   return {
     address,
     curve,
@@ -288,5 +351,6 @@ function parsePins(text: string): SignerPins | undefined {
     ...(allowedRecipients !== undefined ? { allowedRecipients } : {}),
     ...(typeof maxFeePerTransaction === 'string' ? { maxFeePerTransaction } : {}),
     ...(requireSignedPayments !== undefined ? { requireSignedPayments } : {}),
+    ...(allowSignedSellers !== undefined ? { allowSignedSellers } : {}),
   };
 }

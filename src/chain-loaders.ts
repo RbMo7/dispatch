@@ -57,6 +57,7 @@ import { baseNetwork, solanaNetwork, type Network } from './api/network.js';
 import type { SenderConfig, SenderReads } from './api/senders.js';
 import type { DispatchError } from './domain/errors.js';
 import { err, ok, type Result } from './domain/result.js';
+import { promisedBy } from './purchases/promised.js';
 import type { DispatchStore } from './repository/dispatch-store.js';
 import {
   baseSenderAddress,
@@ -707,6 +708,12 @@ export function senderReadsFor(registry: ChainRegistry, store: DispatchStore): S
     },
     listCommitted: (chain, holder, timedOutSince, senderAddress) =>
       store.listCommitted(chain, holder, timedOutSince, senderAddress),
+    promised: async (chain, address, asset) => {
+      const handler = registry.get(chain);
+      return handler.ok
+        ? promisedBy(store.purchases, handler.value, { chain, address })(asset)
+        : 0n;
+    },
     foreignActivity: (chain, address, since) => store.foreignActivity({ chain, address }, since),
     now: () => new Date(),
   };

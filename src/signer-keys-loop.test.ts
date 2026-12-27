@@ -67,6 +67,7 @@ async function engine() {
       readThreshold: () => Promise.resolve(ok(1)),
       listCommitted: () => Promise.resolve([]),
       readAllowance: () => Promise.resolve(null),
+      promised: () => Promise.resolve(0n),
       foreignActivity: () => Promise.resolve(null),
       now,
     }),

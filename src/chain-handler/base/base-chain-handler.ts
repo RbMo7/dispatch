@@ -64,6 +64,7 @@ import { bumpFeeFields, estimateFeeFields } from './fee-estimation.js';
 import { NATIVE_ASSET_SYMBOL } from './known-tokens.js';
 import { buildNativeTransferCall } from './native-transfer.js';
 import { NonceCounter } from './nonce-authority.js';
+import { BasePurchases } from './purchases.js';
 import {
   decodeUnsignedTransaction,
   encodeUnsignedTransaction,
@@ -193,6 +194,8 @@ export class BaseChainHandler implements ChainHandler<'base'> {
   private readonly logger: Logger;
   /** Only set in Safe mode, so a plain handler has no `approval` property at all. */
   readonly approval?: ApprovalCapability<'base'>;
+  /** ADR-0071. A Multisig Sender has it for its chain's reads only: a Safe signs no purchases. */
+  readonly purchases: BasePurchases;
 
   /** #11: present only with a tracing RPC — the Coordinator reads its presence as "per-item outcomes are available". */
   readonly getBundleStatus?: (hash: string) => Promise<Result<BundleSlotStatus[], DispatchError>>;
@@ -228,6 +231,12 @@ export class BaseChainHandler implements ChainHandler<'base'> {
       this.getBundleStatus = (hash) => this.readBundleStatus(traceClient, hash);
     }
     this.logger = (deps.logger ?? defaultLogger).child({ component: 'base-chain-handler' });
+    this.purchases = new BasePurchases({
+      client: this.client,
+      signerClient: this.signerClient,
+      assets: this.assets,
+      logger: this.logger,
+    });
     this.nonceCounter = new NonceCounter(initialNonce);
     this.foreignCheckedTo = confirmedNonce;
   }

@@ -60,6 +60,8 @@ export type SenderReads = {
     timedOutSince: Date,
     senderAddress?: string,
   ): Promise<AssetAmount[]>;
+  /** ADR-0071: what a plain Sender's x402 purchases hold back in `asset`: signed, and not yet taken or expired. */
+  promised(chain: Chain, senderAddress: SenderAddress, asset: string): Promise<bigint>;
   /** ADR-0064: the nonces of `senderAddress`'s wallet another sender used since `since`. */
   foreignActivity(
     chain: Chain,
@@ -76,7 +78,7 @@ export type HolderBalances = {
   /** `sender` for a plain Sender; otherwise the Funding Check's own name for the balance. */
   holder: 'sender' | 'vault' | 'safe' | 'memberKey' | 'executor';
   address: string;
-  /** `committed` is what the Funding Check subtracts from `balance` before paying (ADR-0053, ADR-0054). */
+  /** `committed` is what the Funding Check subtracts from `balance` before paying (ADR-0053, ADR-0054, ADR-0071). */
   assets: {
     asset: string;
     /** Absent when the asset is not configured. */
@@ -176,12 +178,17 @@ export async function readSender(config: SenderConfig, reads: SenderReads): Prom
       assets: await Promise.all(
         assets.map(async (asset) => {
           const balance = await reads.getBalance(chain, address, asset);
+          const promised = approval
+            ? 0n
+            : await reads.promised(chain, config.address as SenderAddress, asset);
           const decimals = config.assets.decimalsOf(chain, asset);
           return {
             asset,
             ...(decimals === undefined ? {} : { decimals }),
             balance: balance.ok ? balance.value.amount : { error: balance.error.code },
-            committed: committed.find((c) => c.asset === asset)?.amount ?? '0',
+            committed: (
+              BigInt(committed.find((c) => c.asset === asset)?.amount ?? '0') + promised
+            ).toString(),
           };
         }),
       ),

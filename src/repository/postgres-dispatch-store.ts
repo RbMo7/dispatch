@@ -101,6 +101,8 @@ import type {
   SetupCheckRecord,
   SignerKeyRecord,
 } from './dispatch-store.js';
+import { PostgresPurchaseStore } from './postgres-purchase-store.js';
+import type { PurchaseStore } from './purchase-store.js';
 
 type DispatchRow = typeof dispatches.$inferSelect;
 type TransactionRow = typeof transactions.$inferSelect;
@@ -328,7 +330,11 @@ async function withVersionsOne(
  * constructor injection (ADR-0014), never creates its own connection.
  */
 export class PostgresDispatchStore implements DispatchStore {
-  constructor(private readonly db: Database) {}
+  readonly purchases: PurchaseStore;
+
+  constructor(private readonly db: Database) {
+    this.purchases = new PostgresPurchaseStore(db);
+  }
 
   async findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null> {
     const row = await this.db.query.dispatches.findFirst({

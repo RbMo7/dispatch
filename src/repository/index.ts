@@ -4,3 +4,6 @@ export * from './postgres-dispatch-store.js';
 export * from './nonce-history-store.js';
 export * from './in-memory-nonce-history-store.js';
 export * from './postgres-nonce-history-store.js';
+export * from './purchase-store.js';
+export * from './in-memory-purchase-store.js';
+export * from './postgres-purchase-store.js';

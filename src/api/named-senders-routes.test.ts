@@ -201,6 +201,7 @@ describe('GET /v1/senders with named Senders (ADR-0060)', () => {
       readThreshold: () => Promise.resolve({ ok: true, value: 1 }),
       listCommitted: () => Promise.resolve([]),
       readAllowance: () => Promise.resolve(null),
+      promised: () => Promise.resolve(0n),
       foreignActivity: () => Promise.resolve(null),
       now: () => new Date(0),
     };

@@ -62,6 +62,8 @@ function fakeReads(options: {
   signerKeys?: Record<string, SignerKeyRecord>;
   threshold?: Partial<Record<Chain, number>>;
   committed?: Record<string, { asset: string; amount: string }[]>;
+  /** What x402 sellers can still take, by `address:asset`. */
+  promised?: Record<string, bigint>;
   foreign?: Record<string, ForeignActivity>;
   /** Per Sender: its limits, or 'unreadable'. A Sender without an entry has its allowance off. */
   allowance?: Record<string, AllowanceLimit[] | 'unreadable'>;
@@ -97,6 +99,8 @@ function fakeReads(options: {
         limits === 'unreadable' ? err({ code: 'RPC_UNAVAILABLE', message: SECRET }) : ok(limits),
       );
     },
+    promised: (_chain, address, asset) =>
+      Promise.resolve(options.promised?.[`${address}:${asset}`] ?? 0n),
     foreignActivity: (_chain, address, since) => {
       const activity = options.foreign?.[address];
       return Promise.resolve(activity && activity.lastSeenAt >= since ? activity : null);
@@ -201,6 +205,23 @@ describe('GET /v1/senders (#111)', () => {
         },
       ],
     });
+  });
+
+  it('counts what x402 sellers can still take as committed (ADR-0071)', async () => {
+    const { reads } = fakeReads({
+      balances: { '0xSender:ETH': '100', '0xSender:USDC': '50' },
+      promised: { '0xSender:USDC': 30n },
+    });
+
+    const response = await getSenders([plain], reads);
+
+    expect(
+      response.json<{ senders: { balances: { assets: unknown }[] }[] }>().senders[0]?.balances[0]
+        ?.assets,
+    ).toMatchObject([
+      { asset: 'ETH', committed: '0' },
+      { asset: 'USDC', balance: '50', committed: '30' },
+    ]);
   });
 
   it("reports a Squads Sender's vault and member key, each with what open Proposals hold back", async () => {

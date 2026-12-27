@@ -9,11 +9,16 @@ import {
 } from './chain-loaders.js';
 import { config } from './config.js';
 import { Coordinator } from './coordinator/coordinator.js';
-import { db } from './db/client.js';
+import { db, queryClient } from './db/client.js';
 import { REJECTED_REQUEST_CAP } from './domain/rejected-request.js';
 import type { SenderRef } from './domain/sender.js';
 import { effectsLoop as runEffectsLoop } from './effects/record-effects.js';
 import { logger } from './logger.js';
+import { PurchaseFlow } from './purchases/purchase-flow.js';
+import {
+  purchaseLoops as runPurchaseLoops,
+  PURCHASES_CHANNEL,
+} from './purchases/purchase-loops.js';
 import { PostgresDispatchStore } from './repository/postgres-dispatch-store.js';
 import { cliContext } from './setup/cli-context.js';
 import { CHECKS } from './setup/checks.js';
@@ -26,6 +31,8 @@ import { signerKeysLoop as runSignerKeysLoop } from './signer-keys-loop.js';
  * per ADR-0009's outbox pattern, never "everything at once."
  */
 const BATCH_LIMIT = 20;
+/** One small read each, all at the same block. */
+const PURCHASE_SETTLE_LIMIT = 50;
 /** How long to wait after a tick before the next one. */
 const POLL_INTERVAL_MS = 2_000;
 /**
@@ -270,6 +277,24 @@ function effectsLoop(): Promise<void> {
   });
 }
 
+/** ADR-0071: signs x402 purchases beside the Senders' own loops, and learns what became of them. */
+function purchaseLoops(): Promise<void> {
+  return runPurchaseLoops({
+    flow: new PurchaseFlow({
+      store: store.purchases,
+      chainHandlers: chainRegistry.handlers,
+      logger,
+    }),
+    senders: coordinator.senders,
+    listen: (onChange) => queryClient.listen(PURCHASES_CHANNEL, onChange, onChange),
+    signLimit: BATCH_LIMIT,
+    settleLimit: PURCHASE_SETTLE_LIMIT,
+    isRunning: () => running,
+    logger,
+    sleep,
+  });
+}
+
 logger.info(
   {
     chains: [...chainRegistry.handlers.keys()],
@@ -295,6 +320,7 @@ await Promise.all([
   signerKeysLoop(),
   setupChecksLoop(),
   effectsLoop(),
+  purchaseLoops(),
 ]);
 
 logger.info('worker stopped');

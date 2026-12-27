@@ -22,6 +22,7 @@ import type { ForeignActivity, SenderAddress, SenderRef } from '../domain/sender
 import type { Attempt, Transaction } from '../domain/transaction.js';
 import type { CheckOutcome } from '../setup/run.js';
 import type { SignerPins } from '../signer/client.js';
+import type { PurchaseStore } from './purchase-store.js';
 
 /** ADR-0054: a multisig Call claimed, validated and funded, to be written down as `UNPROPOSED`. */
 export type NewUnproposedInput = {
@@ -196,6 +197,8 @@ export type SetupCheckRecord = CheckOutcome & { ranAt: Date };
  * tested against InMemoryDispatchStore instead of a real database.
  */
 export interface DispatchStore {
+  /** ADR-0071: x402 purchases, which are never Dispatches and share nothing with them but the Sender. */
+  readonly purchases: PurchaseStore;
   /** The Managed Dispatch created with this Idempotency Key, or null. */
   findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null>;
   /** Idempotent create (ADR-0021): resubmitting an existing idempotencyKey returns the original Dispatch. */
