@@ -196,7 +196,8 @@ curl -s "$DISPATCH_URL/health"
 ## Where things run in production
 
 - Run the API and the worker against the same `DATABASE_URL`. The API stores Dispatches and the worker claims them from the same tables.
-- Run one worker per engine. The worker owns each Sender's nonce and its pending transactions.
+- Run one worker per engine. The worker owns each Sender's nonce and its pending transactions. A second worker on the same database logs `another worker is already running on this database` and waits for the first to stop, so a deploy can start the new one first. It never shares the work.
+- Restart the worker when it exits, as Compose does with `restart: unless-stopped`. It stops itself if another worker took over while its own database connection was down.
 - Run one engine per Sender. Never point two engines at the same Sender key, and never send from a Sender's address with anything else, such as a wallet app or a script, while the engine runs. Two senders that share a key use the same Base nonces, and each fails the other's transactions with `NONCE_ALREADY_USED`. To split work, such as payroll and refunds, give one engine several [named Senders](../guides/multiple-senders.md), each with its own key.
 - Put the Signer on a private network that only the worker can reach. The API needs no Signer settings. [Set up a Signer](./signer.md#6-place-the-signer-on-a-private-network) has the details.
 - Serve the API, the console and the docs over TLS, through a proxy in front of port 8420.
