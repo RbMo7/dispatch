@@ -70,7 +70,7 @@ These rules apply:
 - **What counts as different.** The chain, the items and their order, the Bulk Call settings, a signed list's payments, and a Relay Dispatch's signed bytes. `sender` and `retryPolicy` are compared when the request sends them. A signed list you sign again with the same payments is the same request.
 - **A refused request does not use up its key.** A `400` stores nothing, so you can fix the request and send it again with the same key.
 - **A failed or cancelled Dispatch keeps its key.** Sending the key again returns that Dispatch's id and creates nothing. To retry the payments, send them in a new Dispatch with a new key.
-- **Managed and Relay Dispatches keep separate keys.** One key can name one of each.
+- **Managed Dispatches, Relay Dispatches and purchases keep separate keys.** One key can name one of each. [A purchase](./openapi.yaml#buy-from-an-x402-seller) follows the same rules, and its key is its id.
 
 ## Next steps
 

@@ -1358,9 +1358,11 @@ paths:
         purchase](#get-a-purchase), or repeat the request. A purchase that is not signed within 60
         seconds fails with `PURCHASE_TIMED_OUT` and is never signed after that.
 
-        The `Idempotency-Key` is the purchase's id. The same key always returns the same purchase,
-        whatever the rest of the request says, and USDC takes the payment for one id at most once. So
-        when an answer is lost, repeat the request with the same key. A new key is a new payment.
+        The `Idempotency-Key` is the purchase's id, and USDC takes the payment for one id at most once.
+        So when an answer is lost, repeat the request with the same key: it returns the same purchase,
+        even with a renewed `sellerList`. A different price, seller, `sender` or `resource` with that
+        key gets `409` with `IDEMPOTENCY_KEY_REUSED`, and nothing is created. A new key is a new
+        payment.
 
         `400` stores nothing and does not use up its key. Unlike a refused Dispatch, it is not kept
         under [Rejected](./openapi.yaml#list-refused-requests).
@@ -1377,6 +1379,7 @@ paths:
             buyForecast: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
             buyShort: { value: 91b2e5a0-3c74-4d8f-a6e1-000000000019 }
             buyLate: { value: 7e1b3f60-52ad-4c8e-b0f9-64a1c2d8e573 }
+            keyReused: { value: 4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1 }
             overThePrice: { value: 0d4c7a15-9be2-4f63-8a70-1f5e6b2c9d38 }
             otherToken: { value: 5a9e2d71-3f08-4b6c-91d4-c7e0a8f61b25 }
             senderMayNotBuy: { value: e2f86b03-7c1d-4a95-b8e6-3d90a5c4f712 }
@@ -1436,6 +1439,22 @@ paths:
                     extra: { name: USDC, version: '2' }
                   sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
                   resource: https://api.example.com/forecast
+              keyReused:
+                summary: Another purchase, with a key that is already used
+                value:
+                  chain: base
+                  sender: agents
+                  x402Version: 2
+                  paymentRequirements:
+                    scheme: exact
+                    network: eip155:84532
+                    amount: '10000'
+                    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
+                    payTo: '0x8ba1f109551bD432803012645Ac136ddd64DBA72'
+                    maxTimeoutSeconds: 60
+                    extra: { name: USDC, version: '2' }
+                  sellerList: eyJhbGciOiJFZERTQSIsInR5cCI6ImRpc3BhdGNoLXNlbGxlcnMrand0In0.eyJqdGkiOiJzZWxsZXJzLTIwMjYtMTIiLCJpYXQiOjE3OTgwMzU5MDAsImV4cCI6MTgwMDYyNzkwMCwibmV0d29yayI6ImVpcDE1NTo4NDUzMiIsInNlbmRlciI6IjB4RjRjN0M0MTIzMDRFZTYzRkQ4NjM2MTIyNjU4NzNDYkQxRWE2NUQxNCIsInNlbGxlcnMiOlt7Im5hbWUiOiJXZWF0aGVyIEFQSSIsInBheVRvIjoiMHg4YmExZjEwOTU1MWJENDMyODAzMDEyNjQ1QWMxMzZkZGQ2NERCQTcyIiwiYXNzZXQiOiIweDAzNkNiRDUzODQyYzU0MjY2MzRlNzkyOTU0MWVDMjMxOGYzZENGN2UiLCJtYXhQZXJQYXltZW50IjoiNTAwMDAiLCJtYXhUb3RhbCI6IjIwMDAwMDAifV19.yFYdrP1DlwugOC0MsQmGQ78IVdkf5fUISjtZyP8T3LD_yUNPrvYxwupYurciAKKiP3_NaEpj6PHPWMlyxJncBA
+                  resource: https://api.example.com/history
               overThePrice:
                 summary: A price over the seller's cap
                 value:
@@ -1611,6 +1630,18 @@ paths:
                   value: { error: 'the Idempotency-Key must be 1 to 100 letters, digits or any of . _ : ~ -' }
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The `Idempotency-Key` already created a purchase from a different request. Nothing was created. If this is a new payment, send it with a new key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                keyReused:
+                  summary: Another purchase, with a key that is already used
+                  value:
+                    code: IDEMPOTENCY_KEY_REUSED
+                    message: 'the Idempotency-Key "4f6d0c1e-8a52-4c1b-9d37-2e5b7a90c6f1" already created a purchase from a different request, so nothing new was created. If this is a new payment, send it with a new key'
     get:
       tags: [Purchases]
       operationId: listPurchases

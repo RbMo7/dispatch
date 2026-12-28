@@ -299,11 +299,13 @@ describe('buying from an x402 API, end to end', () => {
     expect(logged.join('\n')).not.toContain(signature.slice(2));
   });
 
-  it('gives a repeated id its purchase, never a signature for another price', async () => {
+  it('gives a repeated id its purchase, and never a signature for another price', async () => {
     const first = await buy('order-2');
-    const second = await buy('order-2', { amount: '1' });
+    const again = await buy('order-2');
+    const cheaper = await buy('order-2', { amount: '1' });
 
-    expect(second).toEqual(first);
+    expect(again).toEqual(first);
+    expect(cheaper).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_KEY_REUSED' } });
     expect(signatures('order-2')).toBe(1);
   });
 

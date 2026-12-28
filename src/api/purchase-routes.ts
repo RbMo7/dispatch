@@ -10,6 +10,7 @@ import type { DispatchStore } from '../repository/dispatch-store.js';
 import type { NewPurchase } from '../repository/purchase-store.js';
 import { purchaseNonce, purchaseToken } from '../signer/purchase.js';
 import { decodeCursor, DEFAULT_LIST_LIMIT, encodeCursor, MAX_LIST_LIMIT } from './dispatch-list.js';
+import { isRepeatPurchase, keyReused } from './idempotency.js';
 import { type ApiTokens, requireToken } from './operator-auth.js';
 import { isEvmAddress, readSellerList, sellerOn } from './seller-list.js';
 import { signedListProblem } from './signed-list.js';
@@ -287,12 +288,18 @@ export const registerPurchaseRoutes: FastifyPluginAsync<PurchaseRouteDeps> = (ap
           error: 'the Idempotency-Key must be 1 to 100 letters, digits or any of . _ : ~ -',
         });
       }
-      // A repeat gets its purchase, even once its list has expired: told only that, a caller would pay again under a new id.
+      // ADR-0021: a repeat gets its purchase, even once its list has expired: told only that, a caller would pay again under a new id.
       let purchase = await store.purchases.get(id);
       if (!purchase) {
         const wanted = await readRequest(id, request.body);
         if (!wanted.ok) return reply.code(400).send(wanted.error);
         purchase = await store.purchases.create(wanted.value);
+      }
+      // Checked after `create` too: another request may have taken the key meanwhile.
+      if (
+        !isRepeatPurchase(purchase, request.body, (chain, at) => chainRegistry.nameOf(chain, at))
+      ) {
+        return reply.code(409).send(keyReused(id, 'a purchase'));
       }
       const latest = await signedOrLate(purchase);
       return reply

@@ -31,7 +31,7 @@ export type Purchase = {
   maxTimeoutSeconds: number;
   /** The Signed Seller List, as submitted. */
   sellerList: string;
-  /** What is being bought, for people. Decides nothing. */
+  /** What is being bought, for people. It only tells a repeated request from another purchase. */
   resource: string | null;
   /** From then on the seller can no longer take it. Null until the Signer is asked. */
   validBefore: Date | null;

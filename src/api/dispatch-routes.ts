@@ -253,7 +253,9 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
           relayDispatch.chain !== chain ||
           relayDispatch.signedTransaction !== signedTransaction
         ) {
-          return reply.code(409).send(keyReused(idempotencyKey, relayDispatch));
+          return reply
+            .code(409)
+            .send(keyReused(idempotencyKey, `the Dispatch ${relayDispatch.id}`));
         }
         return reply.code(202).send({ dispatchId: relayDispatch.id, status: relayDispatch.status });
       }
@@ -274,7 +276,7 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
       const answer = (dispatch: Dispatch) =>
         isRepeatOf(dispatch, request.body, nameOf)
           ? reply.code(202).send({ dispatchId: dispatch.id, status: dispatch.status })
-          : reply.code(409).send(keyReused(idempotencyKey, dispatch));
+          : reply.code(409).send(keyReused(idempotencyKey, `the Dispatch ${dispatch.id}`));
       const existing = await store.findDispatchByIdempotencyKey(idempotencyKey);
       if (existing) return answer(existing);
 

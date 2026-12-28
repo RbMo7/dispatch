@@ -209,17 +209,69 @@ describe('POST /v1/purchases (ADR-0071)', () => {
     expect(await post()).toMatchObject({ status: 200, body: { status: 'failed', error } });
   });
 
-  it('answers a repeat with the same purchase, whatever it now asks for', async () => {
+  it.each<[string, Record<string, unknown>]>([
+    ['unchanged', {}],
+    [
+      'with its list renewed, since expired',
+      { sellerList: company.sign(claims({ iat: nowSeconds() - 9, exp: nowSeconds() - 1 })) },
+    ],
+    [
+      'with the seller giving another time limit',
+      { paymentRequirements: price({ maxTimeoutSeconds: 90 }) },
+    ],
+    [
+      'spelled another way',
+      {
+        paymentRequirements: price({
+          asset: USDC.toLowerCase(),
+          payTo: SELLER.toLowerCase(),
+          amount: '0010000',
+        }),
+      },
+    ],
+    ['without its Sender and resource', { sender: undefined, resource: undefined }],
+  ])('answers a repeat with the same purchase: %s', async (_, more) => {
     const { store, post } = await setup();
     await post();
     await signIt(store, 'inv-1');
 
-    const expired = company.sign(claims({ iat: nowSeconds() - 9, exp: nowSeconds() - 1 }));
-    const dearer = order({ paymentRequirements: price({ amount: '9' }), sellerList: expired });
-    expect(await post(dearer)).toMatchObject({
+    expect(await post(order(more))).toMatchObject({
       status: 200,
       body: { purchaseId: 'inv-1', amount: '10000', payload: payload('inv-1') },
     });
+    expect(await store.purchases.list({ after: null, limit: 10 })).toHaveLength(1);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['the amount', { paymentRequirements: price({ amount: '9' }) }],
+    ['the seller', { paymentRequirements: price({ payTo: PAYOUTS }) }],
+    ['the token', { paymentRequirements: price({ asset: SELLER }) }],
+    ['the network', { paymentRequirements: price({ network: 'eip155:8453' }) }],
+    ['the Sender', { sender: 'payouts' }],
+    ['what is bought', { resource: 'https://api.example.com/history' }],
+  ])('refuses a used key when %s differs, and never shows the payment', async (_, more) => {
+    const { store, post } = await setup();
+    await post();
+    await signIt(store, 'inv-1');
+
+    expect(await post(order(more))).toEqual({
+      status: 409,
+      body: {
+        code: 'IDEMPOTENCY_KEY_REUSED',
+        message: expect.stringContaining('"inv-1" already created a purchase') as string,
+      },
+    });
+    expect(await store.purchases.list({ after: null, limit: 10 })).toHaveLength(1);
+  });
+
+  it('refuses the later of two different requests that race for one key', async () => {
+    const { store, post } = await setup();
+    const [a, b] = await Promise.all([
+      post(),
+      post(order({ paymentRequirements: price({ amount: '9' }) })),
+    ]);
+
+    expect([a.status, b.status].sort()).toEqual([202, 409]);
     expect(await store.purchases.list({ after: null, limit: 10 })).toHaveLength(1);
   });
 
