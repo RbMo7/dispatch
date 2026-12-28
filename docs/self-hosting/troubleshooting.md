@@ -42,7 +42,11 @@ It prints `signer refused to start:` and the problem, then exits with code 1. [R
 
 ## A Dispatch stays `queued`
 
-Nothing has claimed it. The worker is not running, is pointed at a different database, or does not serve the chain. Check that the worker is up, that its `DATABASE_URL` matches the API's, and that the chain is in its `ENABLED_CHAINS`. The worker logs `worker started` with its chains when it starts, and `claimed queued dispatches` each time it picks work up.
+Either nothing has claimed it, or the RPC or the Signer is down and the engine is [waiting to try again](../lifecycle.md#when-the-rpc-or-the-signer-is-down).
+
+In the second case the worker logs `outage before anything was sent; this dispatch is tried again` with the error. Fix the RPC or the Signer within an hour of the first try, and the payment goes out by itself.
+
+In the first case the worker is not running, is pointed at a different database, or does not serve the chain. It may also be waiting: `another worker is already running on this database` in its log means a second worker has the work, and `worker started` never follows. Check that the worker is up, that its `DATABASE_URL` matches the API's, and that the chain is in its `ENABLED_CHAINS`. The worker logs `worker started` with its chains when it starts, and `claimed queued dispatches` each time it picks work up.
 
 Every chain with transactions in flight should stay in `ENABLED_CHAINS`. When you remove one, its queued and pending work waits, the worker logs `work is waiting on a chain that is not enabled`, and it resumes once the chain is enabled again.
 
@@ -55,9 +59,9 @@ Read `error.code`. Nothing that failed before signing was sent, so after you fix
 - **`INSUFFICIENT_FUNDS`.** The payer cannot cover it. `chainDetail.short` is the shortfall in the smallest unit. Top up the payer. On Solana remember fees and new token-account rent ([Funding Check](../lifecycle.md#the-funding-check)).
 - **`SIGNER_REFUSED`.** The key's policy refused the transaction. The message is `signer refused: <reason>`, with the same reason as the Signer's audit line. Fix the policy or the request. It is never retried.
 - **`ALREADY_SENT`** (the item is `abandoned`). The chain already has a transaction for this signed payment, and `message` names it. Look it up before anyone signs the payment again ([a restored database](./signer.md#pay-only-from-signed-lists)).
-- **`SIGNER_UNREACHABLE`.** The worker could not get a usable signature. The message names the cause: [Troubleshoot from the engine's side](./signer.md#10-troubleshoot-from-the-engines-side) maps each one.
+- **`SIGNER_UNREACHABLE`.** The worker could not get a usable signature for an hour. The message names the cause: [Troubleshoot from the engine's side](./signer.md#10-troubleshoot-from-the-engines-side) maps each one.
 - **`CHAIN_REJECTED`.** The chain refused or reverted it. `message` has the node's words, and `chainDetail` the raw detail, such as revert data.
-- **`RPC_UNAVAILABLE`.** The RPC timed out, rate-limited or returned a 5xx. Public endpoints rate-limit, so use your own RPC provider for real traffic.
+- **`RPC_UNAVAILABLE`.** The RPC timed out, rate-limited or returned a 5xx for an hour. Public endpoints rate-limit, so use your own RPC provider for real traffic.
 - **`NONCE_ALREADY_USED`.** Something else keeps sending from the Base Sender: a second engine, a wallet app or a script. The engine sends a payment whose nonce was taken again with a fresh nonce, up to 3 times, and fails it only after that. Nothing was paid. See [Another sender uses a Sender's wallet](#another-sender-uses-a-senders-wallet).
 
 ## Another sender uses a Sender's wallet

@@ -393,6 +393,22 @@ export interface ChainHandler<C extends Chain = Chain> {
    */
   foreignNonces?(): Promise<Result<number[], DispatchError>>;
 
+  /** ADR-0039, optional: `signed` came from `sign` and will never be sent, so what signing it took (Base: a nonce) can be used again. */
+  discard?(signed: SignedTransaction): void;
+
+  /**
+   * ADR-0039, optional: only a chain with account nonces implements it. Once
+   * the chain has waited a while for a nonce it has no transaction at (the
+   * network dropped one the engine then abandoned), takes back that nonce and
+   * any later one it has nothing at, so the next transactions use them and
+   * the ones waiting behind can land. `held` reads the signed bytes of
+   * everything of this Sender still in flight, whose nonces are never taken.
+   * Returns the nonces taken back.
+   */
+  recoverNonces?(
+    held: () => Promise<SignedTransaction[]>,
+  ): Promise<Result<number[], DispatchError>>;
+
   /**
    * #11 (ADR-0038), optional: only a chain with Bulk Call implements it —
    * its presence is the capability. Checks a request's `bulkCall` against

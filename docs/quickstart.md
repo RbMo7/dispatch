@@ -322,8 +322,7 @@ Open the transaction in an explorer to see it on chain:
 ## If it does not confirm
 
 - **The item is `failed` with `INSUFFICIENT_FUNDS`.** The Sender cannot pay. `chainDetail.short` is how much more it needs, in the smallest unit. Fund it, then send the payment again with a new `Idempotency-Key`.
-- **The item is `failed` with `SIGNER_UNREACHABLE`.** The worker could not get a signature. Check that the Signer is running and that `SIGNER_AUTH_TOKEN` is the same for the worker and the Signer.
-- **The status stays `queued`.** The worker is not running, or it does not serve this chain. Check `ENABLED_CHAINS` and the worker's log.
+- **The status stays `queued`.** The worker is not running, it does not serve this chain, or it cannot reach the RPC or the Signer. Check `ENABLED_CHAINS` and the worker's log. If the log says `SIGNER_UNREACHABLE`, check that the Signer is running and that `SIGNER_AUTH_TOKEN` is the same for the worker and the Signer. The payment goes out by itself once that is fixed.
 - **The API answers `400` with `CHAIN_NOT_ENABLED`.** The `chain` in your request is not in `ENABLED_CHAINS`.
 
 [Troubleshooting](./self-hosting/troubleshooting.md) covers the rest.

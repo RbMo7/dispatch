@@ -93,7 +93,7 @@ The terminal status for a transaction the engine has stopped actively tracking w
 _Avoid_: FAILED (reserved for a definitive on-chain outcome only), CANCELLED (an operator's action — see **Cancelled**; nothing stopped an abandoned transaction)
 
 **Cancelled**:
-The terminal status of a Dispatch that a client or an operator withdrew before the engine claimed it, so nothing was ever signed, proposed or sent (ADR-0056). Only a Dispatch can be cancelled, never a single item, and never once claimed: a signed transaction cannot be safely unsent, and an open Proposal is the Approvers' to reject.
+The terminal status of a Dispatch that a client or an operator withdrew before the engine claimed it, so nothing was ever signed, proposed or sent (ADR-0056). Only a Dispatch can be cancelled, never a single item, and never once claimed, unless an outage put it back in the queue with nothing sent (ADR-0072): a signed transaction cannot be safely unsent, and an open Proposal is the Approvers' to reject.
 _Avoid_: Abandoned (nobody acted), Failed (the chain refused it), Revoked
 
 **Bulk Call**:

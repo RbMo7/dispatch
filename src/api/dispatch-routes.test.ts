@@ -15,6 +15,7 @@ import { err, ok, type Result } from '../domain/result.js';
 import { InMemoryDispatchStore } from '../repository/in-memory-dispatch-store.js';
 import { MAX_SCANNED_ROWS } from './dispatch-list.js';
 import { registryFromConfig } from '../asset-registry/configured-assets.js';
+import { replaceOne } from '../repository/test-support/replace-one.js';
 
 const AUTH_HEADERS = { authorization: 'Bearer test-token' };
 
@@ -868,7 +869,7 @@ describe('GET /v1/dispatch/:id', () => {
         signedBytes: 'bytes',
         hash: 'hash-original',
       });
-      const replacement = await store.createReplacementTransaction(original.id, {
+      const replacement = await replaceOne(store, original.id, {
         signedBytes: 'bumped',
         hash: 'hash-bumped',
       });

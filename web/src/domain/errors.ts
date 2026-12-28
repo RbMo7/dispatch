@@ -178,12 +178,12 @@ export const CATALOGUE = {
     next: (_, ctx) =>
       ctx.asset
         ? 'Try again in a moment.'
-        : 'Send it again later with a new key. Use your own RPC provider for real traffic.',
+        : 'The engine tried for an hour and sent nothing. Send it again with a new key once the RPC answers, and use your own RPC provider for real traffic.',
     fix: () => SETUP,
   },
   SIGNER_UNREACHABLE: {
     title: 'Signer unreachable',
-    text: 'The worker could not reach the Signer, or got back an unusable signature. Nothing was sent.',
+    text: 'For an hour, the worker could not reach the Signer, or got back an unusable signature. Nothing was sent.',
     next: 'Check the Signer, then send again with a new key.',
     fix: () => SETUP,
   },

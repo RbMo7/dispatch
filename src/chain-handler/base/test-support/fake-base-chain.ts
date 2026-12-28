@@ -20,8 +20,10 @@ type Mined = { hash: Hex; from: string; nonce: number; to: string; value: bigint
  * An offline Base chain behind the JSON-RPC calls `BaseChainHandler` makes:
  * one account nonce per address, a pool, and receipts. A transaction at the
  * account's next nonce is mined as soon as it is sent; one above waits in the
- * pool until the gap closes. `outsiderSends` is another sender using the same
- * wallet, which evicts any pooled transaction at the nonces it takes.
+ * pool until the gap closes. A pooled transaction is replaced by one paying 10%
+ * more. `outsiderSends` is another sender using the same wallet, which evicts
+ * any pooled transaction at the nonces it takes; `drop` is the network forgetting
+ * one, and `reorg` taking back the block of the last one mined.
  */
 export class FakeBaseChain {
   readonly mined: Mined[] = [];
@@ -29,11 +31,16 @@ export class FakeBaseChain {
   mineOnSend = true;
   /** When true, every receipt read fails as an RPC error. */
   failReceipts = false;
+  /** When set, every send is refused with this message. */
+  refuseSends: string | null = null;
   /** Runs before each `eth_sendRawTransaction` is answered. */
   beforeSend: () => void = () => {};
   private readonly nonces = new Map<string, number>();
   private readonly pool = new Map<string, Map<number, { hash: Hex; raw: Hex }>>();
   private readonly receipts = new Map<Hex, Mined>();
+  /** Every transaction ever accepted, in order. */
+  readonly sent: { hash: Hex; raw: Hex; nonce: number }[] = [];
+  private readonly sentBy = new Map<string, string>();
   private outsiderCount = 0;
 
   nonceOf(address: string): number {
@@ -50,6 +57,37 @@ export class FakeBaseChain {
       this.record({ hash, from, nonce, to: '0xoutsider', value: 0n, ours: false });
     }
     this.minePooled(from);
+  }
+
+  /** The network forgets every pooled transaction of `address`, or the one at `nonce`. */
+  drop(address: string, nonce?: number): void {
+    const pooled = this.pool.get(address.toLowerCase());
+    if (nonce === undefined) pooled?.clear();
+    else pooled?.delete(nonce);
+  }
+
+  /** A transaction this node had dropped is mined after all, from another node's pool. */
+  land(hash: string): void {
+    const from = this.sentBy.get(hash);
+    const sent = this.sent.find((t) => t.hash === hash);
+    if (!from || !sent) throw new Error('fake chain: never sent');
+    const pooled = this.pool.get(from) ?? new Map<number, { hash: Hex; raw: Hex }>();
+    pooled.set(sent.nonce, { hash: sent.hash, raw: sent.raw });
+    this.pool.set(from, pooled);
+    this.minePooled(from);
+  }
+
+  /** The block that mined `hash`, the sender's last, is gone. `instead`, sent at the same nonce, waits in the pool. */
+  reorg(hash: string, instead: string): void {
+    const at = this.mined.findIndex((m) => m.hash === hash);
+    const [mined] = this.mined.splice(at, 1);
+    const other = this.sent.find((t) => t.hash === instead);
+    if (!mined || !other) throw new Error('fake chain: reorg of an unknown transaction');
+    this.receipts.delete(mined.hash);
+    this.nonces.set(mined.from, mined.nonce);
+    const pooled = this.pool.get(mined.from) ?? new Map<number, { hash: Hex; raw: Hex }>();
+    pooled.set(mined.nonce, { hash: other.hash, raw: other.raw });
+    this.pool.set(mined.from, pooled);
   }
 
   mineAll(): void {
@@ -93,11 +131,21 @@ export class FakeBaseChain {
         return { result: hex(10n ** 18n) };
       case 'eth_sendRawTransaction':
         this.beforeSend();
+        if (this.refuseSends) return { error: { code: -32000, message: this.refuseSends } };
         return this.send(params[0] as Hex);
       case 'eth_getTransactionReceipt': {
         if (this.failReceipts) return { error: { code: -32603, message: 'internal error' } };
         const mined = this.receipts.get(params[0] as Hex);
         return { result: mined ? receipt(mined) : null };
+      }
+      case 'eth_getTransactionByHash': {
+        const hash = params[0] as Hex;
+        const pooled = [...this.pool.values()].some((txs) =>
+          [...txs.values()].some((t) => t.hash === hash),
+        );
+        const sent = this.sent.find((t) => t.hash === hash);
+        if (!sent || (!pooled && !this.receipts.has(hash))) return { result: null };
+        return { result: { hash, nonce: hex(sent.nonce), type: '0x2', blockNumber: null } };
       }
       default:
         return { error: { code: -32601, message: `fake chain: no ${method}` } };
@@ -126,9 +174,14 @@ export class FakeBaseChain {
     const existing = pooled.get(nonce);
     if (existing?.hash === hash) return { error: { code: -32000, message: 'already known' } };
     if (existing) {
-      return { error: { code: -32000, message: 'replacement transaction underpriced' } };
+      const old = parseTransaction(existing.raw).maxFeePerGas ?? 0n;
+      if ((tx.maxFeePerGas ?? 0n) * 100n < old * 110n) {
+        return { error: { code: -32000, message: 'replacement transaction underpriced' } };
+      }
     }
     pooled.set(nonce, { hash, raw });
+    this.sent.push({ hash, raw, nonce });
+    this.sentBy.set(hash, from);
     this.pool.set(from, pooled);
     if (this.mineOnSend) this.minePooled(from);
     return { result: hash };

@@ -44,7 +44,27 @@ export type TransactionEffects = {
   /** Token address (lowercase) or mint -> base units, summed. */
   tokens: Map<string, bigint>;
   uncountedTokenMoves: UncountedTokenMove[];
+  /** Solana only: Token instructions that move lamports without saying how many. */
+  uncountedNativeMoves: string[];
+  /** Solana only: programs that could move anything the key owns, because what they do is not read. */
+  unreadPrograms: string[];
+  /** Solana only: instructions that give an account away or lock it, which no amount shows. */
+  handovers: string[];
 };
+
+/** The effects of a transaction that does nothing, to add to. */
+export function noEffects(): TransactionEffects {
+  return {
+    destinations: [],
+    createsContract: false,
+    native: 0n,
+    tokens: new Map(),
+    uncountedTokenMoves: [],
+    uncountedNativeMoves: [],
+    unreadPrograms: [],
+    handovers: [],
+  };
+}
 
 export type Undecodable = { undecodable: string };
 
@@ -179,11 +199,7 @@ export function decodeEvmTransaction(unsigned: Uint8Array): TransactionEffects |
     }
     const effects: TransactionEffects = {
       ...(tx.chainId === undefined ? {} : { chainId: tx.chainId }),
-      destinations: [],
-      createsContract: false,
-      native: 0n,
-      tokens: new Map(),
-      uncountedTokenMoves: [],
+      ...noEffects(),
     };
     const value = tx.value ?? 0n;
     if (tx.to) {
@@ -201,8 +217,7 @@ export function decodeEvmTransaction(unsigned: Uint8Array): TransactionEffects |
 
 /**
  * The System instructions that move lamports out of an account, by their
- * u32 index, and where in the data their u64 lamports sit. The rest
- * (Assign, Allocate, the nonce bookkeeping) move none.
+ * u32 index, and where in the data their u64 lamports sit.
  */
 const SYSTEM_LAMPORTS_OFFSET: Record<number, (data: Buffer) => number> = {
   0: () => 4, // CreateAccount { lamports, space, owner }
@@ -212,18 +227,42 @@ const SYSTEM_LAMPORTS_OFFSET: Record<number, (data: Buffer) => number> = {
   5: () => 4, // WithdrawNonceAccount { lamports }
   11: () => 4, // TransferWithSeed { lamports, seed, owner }
 };
-const LAST_SYSTEM_INSTRUCTION = 12;
 
-function systemLamports(data: Buffer): bigint {
+/**
+ * The System instructions that change who controls an account, or whether it
+ * can still pay. They name no amount, so no cap applies to them.
+ */
+const SYSTEM_HANDOVERS: Record<number, string> = {
+  1: 'Assign',
+  7: 'AuthorizeNonceAccount',
+  8: 'Allocate',
+  9: 'AllocateWithSeed',
+  10: 'AssignWithSeed',
+};
+
+/** AdvanceNonceAccount, InitializeNonceAccount and UpgradeNonceAccount: they move and give away nothing. */
+const SYSTEM_HARMLESS: ReadonlySet<number> = new Set([4, 6, 12]);
+
+/** Records one System instruction. Each is on one of the lists above, or refused as unknown. */
+function systemInstruction(effects: TransactionEffects, data: Buffer): void {
   try {
     const index = data.readUInt32LE(0);
-    if (index > LAST_SYSTEM_INSTRUCTION) throw new Error(`unknown instruction ${index}`);
     const offset = SYSTEM_LAMPORTS_OFFSET[index];
-    return offset ? data.readBigUInt64LE(offset(data)) : 0n;
+    const handover = SYSTEM_HANDOVERS[index];
+    if (offset) effects.native += data.readBigUInt64LE(offset(data));
+    else if (handover) effects.handovers.push(`System ${handover}`);
+    else if (!SYSTEM_HARMLESS.has(index)) throw new Error(`unknown instruction ${index}`);
   } catch (cause) {
     throw new UndecodableError(`System instruction data: ${errorMessage(cause)}`);
   }
 }
+
+/** The Token instructions that send an account's lamports on, which their data does not count. */
+const TOKEN_LAMPORT_MOVES: Record<number, string> = {
+  9: 'CloseAccount',
+  38: 'WithdrawExcessLamports',
+  45: 'UnwrapLamports',
+};
 
 const TRANSFER_CHECKED = 12;
 
@@ -244,13 +283,7 @@ export function decodeSolanaMessage(unsigned: Uint8Array): TransactionEffects | 
     const staticKey = (index: number | undefined): PublicKey | undefined =>
       index === undefined ? undefined : keys[index];
 
-    const effects: TransactionEffects = {
-      destinations: [],
-      createsContract: false,
-      native: 0n,
-      tokens: new Map(),
-      uncountedTokenMoves: [],
-    };
+    const effects = noEffects();
     for (const instruction of message.compiledInstructions) {
       const program = staticKey(instruction.programIdIndex)?.toBase58();
       if (program === undefined) {
@@ -269,9 +302,11 @@ export function decodeSolanaMessage(unsigned: Uint8Array): TransactionEffects | 
           );
           if (typeof use === 'string') throw new UndecodableError(use);
           effects.native += allowancePayment(effects, use);
+        } else {
+          effects.unreadPrograms.push(program);
         }
       } else if (program === SOLANA_PROGRAMS.system) {
-        effects.native += systemLamports(data);
+        systemInstruction(effects, data);
       } else if (program === SOLANA_PROGRAMS.token || program === SOLANA_PROGRAMS.token2022) {
         // TransferChecked: u8 12, u64 amount, u8 decimals; accounts source, mint, destination, owner.
         const isTransferChecked = data[0] === TRANSFER_CHECKED && data.length >= 10;
@@ -284,6 +319,8 @@ export function decodeSolanaMessage(unsigned: Uint8Array): TransactionEffects | 
               ? 'a TransferChecked whose mint comes from an address lookup table'
               : `Token instruction ${data[0] ?? '(empty)'}`,
           });
+          const lamportMove = TOKEN_LAMPORT_MOVES[data[0] ?? -1];
+          if (lamportMove) effects.uncountedNativeMoves.push(`Token ${lamportMove}`);
         }
       }
     }

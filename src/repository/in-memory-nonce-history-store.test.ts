@@ -52,7 +52,7 @@ describe('InMemoryNonceHistoryStore', () => {
     ]);
   });
 
-  it('recording the same (chain, senderAddress, nonce) again is a no-op, keeping the first hash', async () => {
+  it('keeps one record per (chain, sender, nonce), with the latest hash', async () => {
     const store = new InMemoryNonceHistoryStore();
 
     await store.recordNonce({
@@ -69,7 +69,7 @@ describe('InMemoryNonceHistoryStore', () => {
     });
 
     expect(await store.listNonceHistory('base', '0xsender')).toEqual([
-      { chain: 'base', senderAddress: '0xsender', nonce: 0, hash: '0xoriginal' },
+      { chain: 'base', senderAddress: '0xsender', nonce: 0, hash: '0xreplacement' },
     ]);
   });
 

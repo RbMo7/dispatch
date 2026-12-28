@@ -10,8 +10,7 @@ export class InMemoryNonceHistoryStore implements NonceHistoryStore {
   private readonly records = new Map<string, NonceHistoryRecord>();
 
   recordNonce(record: NonceHistoryRecord): Promise<void> {
-    const existingKey = key(record.chain, record.senderAddress, record.nonce);
-    if (!this.records.has(existingKey)) this.records.set(existingKey, record);
+    this.records.set(key(record.chain, record.senderAddress, record.nonce), record);
     return Promise.resolve();
   }
 

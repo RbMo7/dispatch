@@ -13,6 +13,7 @@ import { senderKey, type SenderAddress } from '../domain/sender.js';
 import type { Transaction } from '../domain/transaction.js';
 import type { DispatchStore } from '../repository/dispatch-store.js';
 import type { CoordinatorSender } from './coordinator-sender.js';
+import { writeDown } from './write-down.js';
 
 /** ADR-0054: how long Approvers have before the engine stops waiting and abandons the Calls (ADR-0053). */
 export const DEFAULT_APPROVAL_DEADLINE_MS = 72 * 60 * 60 * 1000;
@@ -755,12 +756,15 @@ export class ApprovalFlow {
     const hash = handler.transactionHash(signed.value);
     if (!hash.ok) {
       log.warn({ error: hash.error }, 'hashing the execute failed; retrying next time');
+      handler.discard?.(signed.value);
       await this.backOff(proposal, hash.error.code);
       return;
     }
 
     // ADR-0041: the signed execute is written down, the Calls PENDING, before anything is sent.
-    const rows = await this.store.markProposalExecuting(proposal.id, signed.value, hash.value);
+    const rows = await writeDown(handler, signed.value, () =>
+      this.store.markProposalExecuting(proposal.id, signed.value, hash.value),
+    );
     await this.reschedule(proposal, this.cadence(approval));
     log.info({ hash: hash.value, approvals: snapshot.approvals }, 'executing approved proposal');
 
@@ -976,15 +980,16 @@ export class ApprovalFlow {
     }
 
     // ADR-0041: written down before it is sent; the dead predecessor is dropped at once.
-    const replacements: Transaction[] = [];
-    for (const member of members) {
-      replacements.push(
-        await this.store.createReplacementTransaction(member.id, {
-          signedBytes: signed.value,
-          hash: newHash.value,
-        }),
-      );
-      await this.store.markDropped(member.id);
+    const replacements = await writeDown(handler, signed.value, () =>
+      this.store.replaceTransactions(
+        members.map((m) => m.id),
+        { signedBytes: signed.value, hash: newHash.value },
+        {},
+      ),
+    );
+    if (!replacements) {
+      log.warn('execute already replaced or settled elsewhere; nothing sent');
+      return;
     }
     const broadcast = await handler.broadcast(signed.value);
     if (broadcast.ok) {

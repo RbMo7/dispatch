@@ -143,7 +143,7 @@ Fix: point the RPC variable at the network you mean, or on Base set `BASE_CHAIN_
 
 Id `signer.reachable`. Runs in doctor and the worker.
 
-Checks that the Signer at `SIGNER_URL` answers and accepts `SIGNER_AUTH_TOKEN`, by reading the policy of a Sender's key. That read never signs anything. It fails when `SIGNER_AUTH_TOKEN` is unset, when the Signer refuses the token, when nothing answers, or when the answer is not from a Signer. It warns when no enabled chain has a Sender to ask about. Without the Signer, every payment fails with `SIGNER_UNREACHABLE`. Fix: set `SIGNER_AUTH_TOKEN` to the Signer's own value, or start the Signer with `docker compose up -d signer`, or point `SIGNER_URL` at it.
+Checks that the Signer at `SIGNER_URL` answers and accepts `SIGNER_AUTH_TOKEN`, by reading the policy of a Sender's key. That read never signs anything. It fails when `SIGNER_AUTH_TOKEN` is unset, when the Signer refuses the token, when nothing answers, or when the answer is not from a Signer. It warns when no enabled chain has a Sender to ask about. Without the Signer, every payment waits, and after an hour fails with `SIGNER_UNREACHABLE`. Fix: set `SIGNER_AUTH_TOKEN` to the Signer's own value, or start the Signer with `docker compose up -d signer`, or point `SIGNER_URL` at it.
 
 ### Key held
 

@@ -49,7 +49,7 @@ export type Transaction = {
    * base-chain-handler issue 07: when this Transaction was last marked
    * CONFIRMED — null unless status is (or once was) CONFIRMED. What the
    * reorg safety net's bounded re-check window measures elapsed time
-   * against, mirroring `abandonedAt`'s own shape; cleared by `reopenTransaction`
+   * against, mirroring `abandonedAt`'s own shape; cleared by `reopenTransactions`
    * (a re-check that found the receipt gone), set again if it later re-confirms.
    */
   confirmedAt: Date | null;

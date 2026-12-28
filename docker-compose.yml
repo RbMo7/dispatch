@@ -52,6 +52,8 @@ services:
   worker:
     build: .
     command: ['node', 'dist/worker.js']
+    # It stops itself when another worker takes over while its database connection is down.
+    restart: unless-stopped
     # Chain, auth and RPC settings (.env.example); the lines below override what they must.
     env_file:
       - path: .env

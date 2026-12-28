@@ -72,6 +72,12 @@ import {
   type EncodedEvmTransaction,
 } from './transaction-codec.js';
 
+/** ADR-0039: how often to look for a nonce the chain is stuck waiting for, and how long it must have waited there: long enough that no node is merely lagging. */
+const NONCE_CHECK_INTERVAL_MS = 15_000;
+const NONCE_STALL_MS = 60_000;
+/** At most this many nonces are looked at once: each costs an RPC read. The rest follow on the next check. */
+const NONCE_RECOVERY_BATCH = 50;
+
 /** issue 05: what `prepare` falls back to when `eth_estimateGas` fails (a simulated revert) — generous enough for any call this handler realistically submits, comfortably under Base's block gas limit. */
 const FALLBACK_GAS_LIMIT = 500_000n;
 
@@ -106,6 +112,8 @@ export type BaseChainHandlerDeps = {
   fetch?: typeof fetch;
   /** Defaults to the shared app logger under a `component: 'base-chain-handler'` binding. Injectable so tests/tools can point it elsewhere. */
   logger?: Logger;
+  /** Injectable so `recoverNonces`'s waits are testable without real time. */
+  now?: () => Date;
 };
 
 /**
@@ -197,7 +205,7 @@ export class BaseChainHandler implements ChainHandler<'base'> {
   /** #11: present only with a tracing RPC — the Coordinator reads its presence as "per-item outcomes are available". */
   readonly getBundleStatus?: (hash: string) => Promise<Result<BundleSlotStatus[], DispatchError>>;
 
-  /** #24: nonces `sign` assigned whose transaction hasn't been sent yet — the only ones a refused broadcast may release. */
+  /** #24: nonces `sign` assigned whose transaction hasn't been sent yet — the only ones a failed signature or a refused broadcast may release. */
   private readonly unsentNonces = new Set<number>();
 
   /** issue 02: the single next-nonce authority for `senderAddress` (nonce-authority.ts) — assigned in-process, never via a per-request `eth_getTransactionCount("pending")` read, so concurrent Managed Dispatch submissions can't collide or skip (ADR-0002's single-nonce-authority requirement). */
@@ -205,6 +213,11 @@ export class BaseChainHandler implements ChainHandler<'base'> {
 
   /** #172: every nonce below this has been checked for another sender's use. */
   private foreignCheckedTo: number;
+
+  private readonly now: () => Date;
+  /** ADR-0039: the nonce the chain was waiting for at the last check, and since when. */
+  private waitingAt: { nonce: number; since: number } | null = null;
+  private nextNonceCheckAt = 0;
 
   private constructor(
     deps: BaseChainHandlerDeps & { client: PublicClient; senderAddress: Address },
@@ -230,6 +243,7 @@ export class BaseChainHandler implements ChainHandler<'base'> {
     this.logger = (deps.logger ?? defaultLogger).child({ component: 'base-chain-handler' });
     this.nonceCounter = new NonceCounter(initialNonce);
     this.foreignCheckedTo = confirmedNonce;
+    this.now = deps.now ?? (() => new Date());
   }
 
   /**
@@ -453,8 +467,9 @@ export class BaseChainHandler implements ChainHandler<'base'> {
     // fee-bump replacement arrives with its stuck predecessor's nonce.
     const assigned = encoded.nonce === null;
     const nonce = encoded.nonce ?? this.nonceCounter.assignNext();
+    if (assigned) this.unsentNonces.add(nonce);
     const fail = (error: DispatchError): Result<SignedTransaction, DispatchError> => {
-      if (assigned) this.nonceCounter.release(nonce);
+      if (assigned) this.releaseUnsent(nonce);
       return err(error);
     };
 
@@ -522,9 +537,17 @@ export class BaseChainHandler implements ChainHandler<'base'> {
       });
     }
 
-    const signed = serializeTransaction(tx, { r, s, yParity });
-    if (assigned) this.unsentNonces.add(nonce);
-    return ok(signed);
+    return ok(serializeTransaction(tx, { r, s, yParity }));
+  }
+
+  /** Hands back a nonce `sign` assigned whose transaction never went out. Returns whether it was one. */
+  private releaseUnsent(nonce: number): boolean {
+    return this.unsentNonces.delete(nonce) && this.nonceCounter.release(nonce);
+  }
+
+  discard(signed: SignedTransaction): void {
+    const nonce = this.nonceOf(signed);
+    if (nonce !== undefined) this.releaseUnsent(nonce);
   }
 
   /**
@@ -959,7 +982,7 @@ export class BaseChainHandler implements ChainHandler<'base'> {
     const sender = await recoverSender(hex);
     if (!sender.ok) {
       // A local refusal of bytes this handler signed: the nonce never went out.
-      if (this.unsentNonces.delete(nonce)) this.nonceCounter.release(nonce);
+      this.releaseUnsent(nonce);
       return sender;
     }
 
@@ -1060,6 +1083,79 @@ export class BaseChainHandler implements ChainHandler<'base'> {
     const foreign: number[] = [];
     for (let nonce = from; nonce < confirmed; nonce++) if (!ours.has(nonce)) foreign.push(nonce);
     return ok(foreign);
+  }
+
+  /**
+   * ADR-0039: after an abandoned transaction is dropped by the network, the
+   * chain waits at its nonce for ever and nothing later can land. Once it has
+   * waited NONCE_STALL_MS at the same nonce, every nonce from there up that
+   * no in-flight transaction holds and whose last transaction the node no
+   * longer knows is handed back. If a dropped one lands after all, the
+   * payment sent at its nonce is refused as "nonce too low" and sent again
+   * (ADR-0064), never lost and never paid twice.
+   */
+  async recoverNonces(
+    held: () => Promise<SignedTransaction[]>,
+  ): Promise<Result<number[], DispatchError>> {
+    const now = this.now().getTime();
+    const assignedTo = this.nonceCounter.peek();
+    if (assignedTo <= this.foreignCheckedTo || now < this.nextNonceCheckAt) return ok([]);
+    this.nextNonceCheckAt = now + NONCE_CHECK_INTERVAL_MS;
+    try {
+      const [latest, pending] = await Promise.all([
+        this.client.getTransactionCount({ address: this.senderAddress, blockTag: 'latest' }),
+        this.client.getTransactionCount({ address: this.senderAddress, blockTag: 'pending' }),
+      ]);
+      this.nonceCounter.forgetGapsBelow(latest);
+      const waitingFor = Math.max(latest, pending);
+      if (waitingFor >= assignedTo) {
+        this.waitingAt = null;
+        return ok([]);
+      }
+      if (this.waitingAt?.nonce !== waitingFor) {
+        this.waitingAt = { nonce: waitingFor, since: now };
+        return ok([]);
+      }
+      if (now - this.waitingAt.since < NONCE_STALL_MS) return ok([]);
+
+      // Read before `held`: one being sent right now is in neither once it is written down.
+      const unused: number[] = [];
+      for (let n = waitingFor; n < assignedTo && unused.length < NONCE_RECOVERY_BATCH; n++) {
+        if (!this.nonceCounter.isGap(n) && !this.unsentNonces.has(n)) unused.push(n);
+      }
+      if (unused.length === 0) return ok([]);
+      const inFlight = new Set((await held()).map((signed) => this.nonceOf(signed)));
+      const lastHash = new Map(
+        (
+          await this.nonceHistoryStore.listNonceHistory('base', getAddress(this.senderAddress), {
+            from: waitingFor,
+            to: assignedTo,
+          })
+        ).map((record) => [record.nonce, record.hash]),
+      );
+      const recovered: number[] = [];
+      for (const nonce of unused) {
+        if (inFlight.has(nonce)) continue;
+        const hash = lastHash.get(nonce);
+        if (hash !== undefined && (await this.isKnown(hash))) continue;
+        recovered.push(nonce);
+      }
+      for (const nonce of recovered) this.nonceCounter.release(nonce);
+      return ok(recovered);
+    } catch (cause) {
+      return err(mapBaseFailure(cause));
+    }
+  }
+
+  /** Whether the node has this transaction at all, mined or waiting. */
+  private async isKnown(hash: string): Promise<boolean> {
+    try {
+      await this.client.getTransaction({ hash: hash as `0x${string}` });
+      return true;
+    } catch (cause) {
+      if (cause instanceof TransactionNotFoundError) return false;
+      throw cause;
+    }
   }
 
   /**
