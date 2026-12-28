@@ -1,5 +1,6 @@
 import type { Address } from 'viem';
 
+import { noEffects } from './effects.js';
 import type { PaymentRecord } from './payment-record.js';
 import { checkPolicy, type Policy } from './policy.js';
 import { purchaseDigest, purchaseToken, type Purchase } from './purchase.js';
@@ -58,12 +59,10 @@ export class Purchases {
       );
     }
     const allowed = checkPolicy(policy, {
+      ...noEffects(),
       chainId: token.chainId,
       destinations: [asset],
-      createsContract: false,
-      native: 0n,
       tokens: new Map([[asset, amount]]),
-      uncountedTokenMoves: [],
     });
     if (!allowed.ok) return allowed;
 

@@ -1,6 +1,7 @@
 import {
   createApproveInstruction,
   createAssociatedTokenAccountIdempotentInstruction,
+  createCloseAccountInstruction,
   createTransferCheckedInstruction,
   createTransferInstruction,
   getAssociatedTokenAddressSync,
@@ -333,6 +334,19 @@ describe('Solana policy', () => {
 
   const memo = new TransactionInstruction({ programId: MEMO, keys: [], data: Buffer.from('hi') });
 
+  /** A Token-2022 instruction with no helper in the SDK, by its index. */
+  function tokenInstruction(index: number): TransactionInstruction {
+    return new TransactionInstruction({
+      programId: TOKEN_2022_PROGRAM_ID,
+      keys: [
+        { pubkey: mint, isSigner: false, isWritable: true },
+        { pubkey: recipient, isSigner: false, isWritable: true },
+        { pubkey: sender, isSigner: true, isWritable: false },
+      ],
+      data: Buffer.from([index]),
+    });
+  }
+
   const evaluate = (raw: Record<string, unknown>, message: Uint8Array) =>
     evaluatePolicy(policy('ed25519', raw), 'ed25519', message);
 
@@ -428,13 +442,99 @@ describe('Solana policy', () => {
     });
   });
 
-  it('maxNativePerTransaction allows System instructions that move no lamports', () => {
-    const assign = SystemProgram.assign({ accountPubkey: sender, programId: MEMO });
-    const allocate = SystemProgram.allocate({ accountPubkey: sender, space: NONCE_ACCOUNT_LENGTH });
-    expect(evaluate({ maxNativePerTransaction: '0' }, legacy(assign, allocate))).toEqual({
+  it.each([
+    ['Assign', SystemProgram.assign({ accountPubkey: sender, programId: MEMO })],
+    [
+      'AssignWithSeed',
+      SystemProgram.assign({
+        accountPubkey: recipient,
+        basePubkey: sender,
+        seed: 'seed',
+        programId: MEMO,
+      }),
+    ],
+    ['Allocate', SystemProgram.allocate({ accountPubkey: sender, space: NONCE_ACCOUNT_LENGTH })],
+    [
+      'AllocateWithSeed',
+      SystemProgram.allocate({
+        accountPubkey: recipient,
+        basePubkey: sender,
+        seed: 'seed',
+        space: NONCE_ACCOUNT_LENGTH,
+        programId: MEMO,
+      }),
+    ],
+    [
+      'AuthorizeNonceAccount',
+      SystemProgram.nonceAuthorize({
+        noncePubkey: recipient,
+        authorizedPubkey: sender,
+        newAuthorizedPubkey: mint,
+      }),
+    ],
+  ])(
+    'refuses System %s under any policy: it gives an account away or locks it',
+    (name, instruction) => {
+      const refusal = {
+        ok: false,
+        reason: `System ${name} gives an account away or locks it, and no payment needs it`,
+      };
+      for (const message of [legacy(instruction), v0([solTransfer(1n), instruction])]) {
+        expect(evaluate({}, message)).toEqual(refusal);
+        expect(
+          evaluate(
+            { allowedDestinations: [MEMO.toBase58()], maxNativePerTransaction: '1000' },
+            message,
+          ),
+        ).toEqual(refusal);
+      }
+    },
+  );
+
+  it('allows the System instructions that only keep a durable nonce', () => {
+    const advance = SystemProgram.nonceAdvance({
+      noncePubkey: recipient,
+      authorizedPubkey: sender,
+    });
+    expect(evaluate({ maxNativePerTransaction: '0' }, legacy(advance))).toEqual({ ok: true });
+  });
+
+  it.each([
+    ['maxNativePerTransaction', { maxNativePerTransaction: '1000' }],
+    ['maxTokenPerTransaction', { maxTokenPerTransaction: { [mint.toBase58()]: '1000' } }],
+  ])('%s refuses a program it cannot count for, unless allowedDestinations lists it', (_, cap) => {
+    const message = legacy(solTransfer(1n), memo);
+    expect(evaluate(cap, message)).toEqual({
+      ok: false,
+      reason: `program ${MEMO.toBase58()} could move funds a cap can't count; list it in allowedDestinations to allow it`,
+    });
+    expect(evaluate({ ...cap, allowedDestinations: [MEMO.toBase58()] }, message)).toEqual({
       ok: true,
     });
   });
+
+  it('a policy with no cap still leaves programs to allowedDestinations', () => {
+    expect(evaluate({ maxFeePerTransaction: '1000000' }, legacy(memo))).toEqual({ ok: true });
+  });
+
+  it('maxTokenPerTransaction with no token in it is no cap', () => {
+    expect(evaluate({ maxTokenPerTransaction: {} }, legacy(memo))).toEqual({ ok: true });
+  });
+
+  it.each([
+    ['CloseAccount', createCloseAccountInstruction(mint, recipient, sender)],
+    ['WithdrawExcessLamports', tokenInstruction(38)],
+    ['UnwrapLamports', tokenInstruction(45)],
+  ])(
+    'maxNativePerTransaction refuses Token %s, whose lamports it cannot count',
+    (name, instruction) => {
+      expect(evaluate({ maxNativePerTransaction: '1000' }, legacy(instruction))).toEqual({
+        ok: false,
+        reason: `Token ${name} moves lamports that can't be counted against maxNativePerTransaction`,
+      });
+      expect(evaluate({ allowedDestinations: [] }, legacy(instruction))).toEqual({ ok: true });
+    },
+  );
 
   it('maxTokenPerTransaction refuses a TransferChecked over the cap, for Token and Token-2022', () => {
     for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
