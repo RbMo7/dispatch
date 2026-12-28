@@ -17,3 +17,4 @@ The key used to be the whole match: a second request with a used key got `202` a
 - **When in doubt it is a repeat.** `sender` and `retryPolicy` are compared only when the request states them, because the operator can change either default between two attempts. A signed list signed again with the same payments is a repeat too, although its times differ. Refusing a true repeat is the dangerous mistake: the caller may send the payment again under a new key.
 - **The key is looked up before the request is validated**, so a repeat gets its Dispatch even if its list expired or its asset was disabled since.
 - **Managed and Relay Dispatches keep separate keys** (ADR-0031). One key can still name one of each.
+- **Purchases follow the same rule** (ADR-0071), with keys of their own.

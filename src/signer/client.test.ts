@@ -2,6 +2,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { SignerClient, type SignRequest } from './client.js';
+import { purchaseDigest, type PurchaseRequest } from './purchase.js';
 import { safeTransactionHash, type SafeTransaction } from './safe-transaction.js';
 
 const request: SignRequest = {
@@ -255,6 +256,114 @@ describe('SignerClient.signSafeTransaction (ADR-0052)', () => {
   });
 });
 
+describe('SignerClient.signPurchase (ADR-0071)', () => {
+  const account = privateKeyToAccount(generatePrivateKey());
+  const purchase: PurchaseRequest = {
+    id: 'invoice-1',
+    network: 'eip155:84532',
+    asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+    payTo: '0x00000000000000000000000000000000000a11ce',
+    amount: '30',
+    validBefore: 1_800_000_060,
+    sellerList: 'a.b.c',
+  };
+  const digest = purchaseDigest(purchase, account.address)!;
+  const signedResponse = (signature: string) =>
+    new Response(
+      JSON.stringify({ signature: Buffer.from(signature.slice(2), 'hex').toString('base64') }),
+      { status: 200 },
+    );
+  const sign = () =>
+    new SignerClient('http://signer.local', 'tok-1').signPurchase(account.address, purchase);
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends the fields, not a hash, and returns the signature once it is the key’s own', async () => {
+    const signature = await account.sign({ hash: digest });
+    const fetchMock = respondWith(signedResponse(signature));
+
+    expect(await sign()).toEqual({ ok: true, value: signature });
+    const [url, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
+    expect(url.href).toBe('http://signer.local/sign');
+    expect(JSON.parse(init.body as string)).toEqual({
+      kind: 'purchase',
+      chain: 'base',
+      curve: 'secp256k1',
+      address: account.address,
+      purchase,
+    });
+  });
+
+  it('says a Signer that does not know the kind must be upgraded', async () => {
+    respondWith(
+      new Response(JSON.stringify({ error: 'unsupported kind: "purchase"' }), { status: 400 }),
+    );
+
+    expect(await sign()).toEqual({
+      ok: false,
+      error: {
+        code: 'SIGNER_REFUSED',
+        message: 'this Signer is too old to sign purchases: upgrade it',
+      },
+    });
+  });
+
+  it('takes the Signer’s own 400 and 403 as final', async () => {
+    respondWith(new Response(JSON.stringify({ error: 'purchase.id is bad' }), { status: 400 }));
+    expect(await sign()).toEqual({
+      ok: false,
+      error: { code: 'SIGNER_REFUSED', message: 'signer refused: purchase.id is bad' },
+    });
+
+    const refusal = { error: 'policy refused', reason: 'over maxTotal' };
+    respondWith(new Response(JSON.stringify(refusal), { status: 403 }));
+    expect(await sign()).toEqual({
+      ok: false,
+      error: {
+        code: 'SIGNER_REFUSED',
+        message: 'signer refused: over maxTotal',
+        chainDetail: refusal,
+      },
+    });
+  });
+
+  it.each([
+    ['a 400 that is not the Signer’s own', new Response('<html>', { status: 400 })],
+    ['a 401', new Response('{}', { status: 401 })],
+    ['a 403 from a proxy', new Response('<html>Forbidden</html>', { status: 403 })],
+    ['a 500', new Response('boom', { status: 500 })],
+  ])('takes %s as no answer, so it is asked again', async (_, response) => {
+    respondWith(response);
+
+    expect(await sign()).toMatchObject({ ok: false, error: { code: 'SIGNER_UNREACHABLE' } });
+  });
+
+  it('refuses a signature for another purchase, and never repeats it in the error', async () => {
+    const other = purchaseDigest({ ...purchase, amount: '31' }, account.address)!;
+    const signature = await account.sign({ hash: other });
+    respondWith(signedResponse(signature));
+
+    const result = await sign();
+
+    expect(!result.ok && result.error.code).toBe('SIGNER_UNREACHABLE');
+    expect(JSON.stringify(result)).not.toContain(signature.slice(2, 66));
+  });
+
+  it('asks nothing for a token the Signer signs no purchases in', async () => {
+    const fetchMock = respondWith(signedResponse('0x'));
+
+    const result = await new SignerClient('http://signer.local', 'tok-1').signPurchase(
+      account.address,
+      { ...purchase, network: 'eip155:1' },
+    );
+
+    expect(!result.ok && result.error.code).toBe('UNSUPPORTED_PURCHASE');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('SignerClient.readPins (ADR-0055)', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -285,6 +394,20 @@ describe('SignerClient.readPins (ADR-0055)', () => {
     expect(await read({ ...pins, allowSpendingLimit: 'true' })).toEqual({ kind: 'pins', pins });
     // A list it cannot read must not look like no list, which means anyone.
     expect(await read({ ...allowed, allowedRecipients: '0x111' })).toMatchObject({
+      kind: 'unreachable',
+    });
+  });
+
+  it('returns whose seller lists the key buys from (ADR-0071)', async () => {
+    const buys = { ...pins, requireSignedPayments: ['pay-key'], allowSignedSellers: ['list-key'] };
+    respondWith(new Response(JSON.stringify(buys), { status: 200 }));
+    expect(await new SignerClient('http://signer.local', 'tok').readPins('0xabc')).toEqual({
+      kind: 'pins',
+      pins: buys,
+    });
+
+    respondWith(new Response(JSON.stringify({ ...buys, allowSignedSellers: 'list-key' })));
+    expect(await new SignerClient('http://signer.local', 'tok').readPins('0xabc')).toMatchObject({
       kind: 'unreachable',
     });
   });

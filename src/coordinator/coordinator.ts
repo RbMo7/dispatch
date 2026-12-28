@@ -19,6 +19,7 @@ import type { Transaction } from '../domain/transaction.js';
 import { logger as defaultLogger } from '../logger.js';
 import type { AssetAmount } from '../domain/proposal.js';
 import { senderKey, type SenderAddress, type SenderRef } from '../domain/sender.js';
+import { promisedBy } from '../purchases/promised.js';
 import type { CommittedHolder, DispatchStore } from '../repository/dispatch-store.js';
 import type { PaymentListUse } from '../signer/client.js';
 import { AllowanceBook } from './allowance-book.js';
@@ -716,11 +717,12 @@ export class Coordinator {
    *
    * A Dispatch fits when, for every requirement, what the Dispatches already
    * admitted from this batch use plus what it needs is within the balance
-   * (less what open Proposals hold back, ADR-0053). One that fits is
-   * admitted and its amounts count against the next; one that doesn't fails
-   * whole, every item with the same `INSUFFICIENT_FUNDS` naming the first
-   * short requirement, and the check goes on to the next Dispatch. So one
-   * oversized Dispatch never fails the small ones claimed with it (#132).
+   * (less what open Proposals and signed x402 purchases hold back, ADR-0053,
+   * ADR-0071). One that fits is admitted and its amounts count against the
+   * next; one that doesn't fails whole, every item with the same
+   * `INSUFFICIENT_FUNDS` naming the first short requirement, and the check
+   * goes on to the next Dispatch. So one oversized Dispatch never fails the
+   * small ones claimed with it (#132).
    *
    * Each balance is read once per batch. A read that fails, or a cost that
    * cannot be estimated, holds back every Dispatch that needs it, since an
@@ -766,6 +768,8 @@ export class Coordinator {
       }
       return cached;
     };
+
+    const promisedIn = promisedBy(this.store.purchases, handler, sender.ref);
 
     /** What the Dispatches admitted so far use, per requirement key. */
     const admitted = new Map<string, bigint>();
@@ -824,7 +828,8 @@ export class Coordinator {
               (await committedFor(committedHolder)).find((c) => c.asset === asset)?.amount ?? '0',
             )
           : 0n;
-        const available = BigInt(balanceResult.value.amount) - committed;
+        const promised = fundedBy === null ? await promisedIn(asset) : 0n;
+        const available = BigInt(balanceResult.value.amount) - committed - promised;
         const before = admitted.get(key) ?? 0n;
         if (before + required > available) {
           const short = (before + required - available).toString();
@@ -838,6 +843,7 @@ export class Coordinator {
               admitted: before.toString(),
               available: available.toString(),
               committed: committed.toString(),
+              promised: promised.toString(),
               short,
             },
             'funding check: insufficient balance, failing the dispatch',
@@ -856,7 +862,7 @@ export class Coordinator {
                   }
                 : fundedBy
                   ? { asset, short, fundedBy }
-                  : { asset, short },
+                  : { asset, short, ...(promised > 0n ? { promised: promised.toString() } : {}) },
           };
           break;
         }

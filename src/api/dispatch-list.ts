@@ -70,13 +70,17 @@ export function encodeCursor(cursor: DispatchCursor): string {
   return Buffer.from(JSON.stringify([cursor.createdAt, cursor.id])).toString('base64url');
 }
 
-export function decodeCursor(raw: string): DispatchCursor | null {
+/** `isId`: what an id of the listed rows looks like. */
+export function decodeCursor(
+  raw: string,
+  isId: (id: string) => boolean = isUuid,
+): DispatchCursor | null {
   try {
     const parsed: unknown = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
     if (!Array.isArray(parsed) || parsed.length !== 2) return null;
     const [createdAt, id] = parsed as unknown[];
     if (typeof createdAt !== 'string' || !EXACT_UTC.test(createdAt)) return null;
-    if (typeof id !== 'string' || !isUuid(id)) return null;
+    if (typeof id !== 'string' || !isId(id)) return null;
     return { createdAt, id };
   } catch {
     return null;

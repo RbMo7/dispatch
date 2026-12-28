@@ -71,7 +71,7 @@ Each entry in `balances` is one balance the Funding Check looks at. `holder` nam
 | `squads` | `vault`, which pays the payments, and `memberKey`, the engine's own key, which pays fees and Proposal rent. |
 | `safe` | `safe`, which pays the payments, and `executor`, the engine's own key, which pays gas. |
 
-Each balance lists the native asset and every known token, in the smallest unit, with `decimals`. The engine's own key lists only its native asset. `committed` is what open Proposals and Calls waiting to be proposed already hold back. It is always `"0"` for a plain Sender. What a new Dispatch can spend is `balance` minus `committed`.
+Each balance lists the native asset and every known token, in the smallest unit, with `decimals`. The engine's own key lists only its native asset. `committed` is what is already spoken for. For a Multisig Sender that is open Proposals and Calls waiting to be proposed. For a plain Sender it is `"0"`, unless the Sender makes [purchases](../openapi.yaml#buy-from-an-x402-seller): then it is what sellers can still take. What a new Dispatch can spend is `balance` minus `committed`.
 
 ## 3. Compare it with your run
 

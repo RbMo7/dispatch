@@ -59,7 +59,10 @@ const OPERATOR_TOKEN = 'contract-test-operator-token';
 /** The `signed` Sender of the examples, and the key its signed lists are checked with. */
 const SIGNED_SENDER = '0xaB18956b2fbB62e952021B700A28666127439366';
 const LIST_KEY = 'MCowBQYDK2VwAyEAo2UsWsgce7ZbiN158+/rhVh7fLsgUmd4SfN/WfYMpAw=';
-/** While the example list is valid: a signed list lasts 30 days at most. */
+/** The `agents` Sender of the purchase examples, and the key its seller list is checked with. */
+const BUYING_SENDER = '0xF4c7C412304Ee63FD863612265873CbD1Ea65D14';
+const SELLER_LIST_KEY = 'MCowBQYDK2VwAyEA8nfbAMSRZPIahP7P1jIR/K4Q4j1kuKJwxYbUKi1QTuA=';
+/** While the example lists are valid: a signed list lasts 30 days at most. */
 const NOW = new Date('2026-12-23T14:30:00.000Z');
 const METHODS = ['get', 'post', 'put', 'patch', 'delete'] as const;
 const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
@@ -260,6 +263,7 @@ const senderReads: SenderReads = {
                         allowedRecipients: ['0x000000000000000000000000000000000000dead'],
                         maxFeePerTransaction: '1000000000000000',
                         requireSignedPayments: [LIST_KEY],
+                        allowSignedSellers: [LIST_KEY],
                       }
                     : {}),
                 },
@@ -298,6 +302,7 @@ const senderReads: SenderReads = {
             ]),
     ),
   listCommitted: () => Promise.resolve([{ asset: 'SOL', amount: '2039280' }]),
+  promised: () => Promise.resolve(0n),
   foreignActivity: () => Promise.resolve(null),
   now: () => new Date('2026-11-01T02:09:20.649Z'),
 };
@@ -389,8 +394,28 @@ const readToken: ReadToken = (address) =>
       : err({ code: 'NOT_A_TOKEN', message: `${address} has no contract code on this chain` }),
   );
 
+/** What the worker makes of a purchase before the API answers: `buyLate` waits, more than 10000 is not there, and the rest is signed. */
+function playPurchaseWorker({ purchases }: InMemoryDispatchStore) {
+  const create = purchases.create.bind(purchases);
+  const late = scenarios().find((s) => s.name === 'buyLate')?.headers['Idempotency-Key'];
+  purchases.create = async (input) => {
+    const created = await create(input);
+    const { id } = created;
+    if (id === late) return created;
+    if (BigInt(input.amount) > 10_000n) {
+      await purchases.markFailed(id, { code: 'INSUFFICIENT_FUNDS', message: 'short' });
+    } else {
+      const validBefore = new Date(NOW.getTime() + input.maxTimeoutSeconds * 1000);
+      await purchases.markAsked([{ id, validBefore, atBlock: '1' }]);
+      await purchases.markSigned(id, `0x${'ab'.repeat(65)}`);
+    }
+    return (await purchases.get(id)) ?? created;
+  };
+}
+
 async function buildContractApp() {
   const store = new InMemoryDispatchStore();
+  playPurchaseWorker(store);
   await store.seedConfigAssets(
     configuredAssets({
       // FLOW and FSPL are the test tokens of the live run the timeline and call examples come from.
@@ -424,7 +449,20 @@ async function buildContractApp() {
     },
     readAt: NOW,
   });
-  // Three named Senders on Base, `payouts` the default, and one on Solana.
+  await store.recordSignerKey({
+    chain: 'base',
+    address: BUYING_SENDER,
+    read: {
+      pins: {
+        address: BUYING_SENDER,
+        curve: 'secp256k1',
+        requireSignedPayments: [SELLER_LIST_KEY],
+        allowSignedSellers: [SELLER_LIST_KEY],
+      },
+    },
+    readAt: NOW,
+  });
+  // Four named Senders on Base, `payouts` the default, and one on Solana.
   const chainRegistry = ChainRegistry.fromSenders([
     {
       ...sender('base', 'payouts', '0x7499BC37AcA4f0F4a7A982Afdfea340AfDd74e6A', true),
@@ -438,6 +476,10 @@ async function buildContractApp() {
     {
       ...sender('base', 'signed', SIGNED_SENDER, false),
       handler: await baseHandler(SIGNED_SENDER),
+    },
+    {
+      ...sender('base', 'agents', BUYING_SENDER, false),
+      handler: await baseHandler(BUYING_SENDER),
     },
     {
       ...sender('solana', 'payouts', '33zPSL7vhxoi6TU8DAeTJCrmcmEU7zsmhZGh7BrDjCXf', true),
@@ -460,6 +502,8 @@ async function buildContractApp() {
     readToken: { base: readToken, solana: readToken },
     listSenders: () => Promise.all(senderConfigs.map((config) => readSender(config, senderReads))),
     readSetup,
+    // The clock stands still here, so a wait would never end.
+    purchaseWaitMs: 0,
     pingDatabase: () => (database.up ? Promise.resolve() : Promise.reject(new Error('down'))),
   });
   app.addHook('onRoute', ({ method, url }) => {
@@ -602,9 +646,13 @@ describe('docs/openapi.yaml against the real routes', () => {
   it('answers every example with its documented status and a body that matches the schema', async () => {
     // Creates first, so the reads and cancels below find the Dispatches the examples name. Flag
     // Rules before Dispatches, so the held example has a rule to match.
-    const creates = ['createFlagRule', 'addAsset', 'addContract', 'createDispatch'].flatMap((id) =>
-      all.filter((s) => s.operationId === id),
-    );
+    const creates = [
+      'createFlagRule',
+      'addAsset',
+      'addContract',
+      'createDispatch',
+      'createPurchase',
+    ].flatMap((id) => all.filter((s) => s.operationId === id));
     // A 409 needs a claimed Dispatch or a deleted rule, so it runs last, after everything else is claimed.
     const tooLate = all.filter((s) => s.status === '409');
     const rest = all.filter((s) => !creates.includes(s) && !tooLate.includes(s));

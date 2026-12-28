@@ -12,6 +12,7 @@ import type {
   ExpectedTotals,
   Proposal,
 } from '../domain/proposal.js';
+import type { Purchase, PurchaseOutcome } from '../domain/purchase.js';
 import type { Result } from '../domain/result.js';
 import type { PaymentListUse } from '../signer/client.js';
 
@@ -234,6 +235,40 @@ export interface ApprovalCapability<C extends Chain = Chain> {
   readonly allowance?: AllowanceCapability<C>;
 }
 
+/** ADR-0071: what a chain is asked about a purchase it may have settled. */
+export type PurchaseCheck = Pick<
+  Purchase,
+  'id' | 'senderAddress' | 'asset' | 'validBefore' | 'askedAtBlock'
+>;
+
+/**
+ * ADR-0071, optional: only a chain that x402 purchases can be paid on
+ * implements it. The seller's facilitator sends the payment and pays its gas,
+ * so nothing here prepares, broadcasts or uses a nonce.
+ */
+export interface PurchaseCapability {
+  /** `owner`'s balance of the token at `asset`, and a block no later than the chain's latest. */
+  readFunds(
+    owner: string,
+    asset: string,
+  ): Promise<Result<{ balance: bigint; atBlock: string }, DispatchError>>;
+  /**
+   * Has the Signer sign it, and checks what comes back. `SIGNER_UNREACHABLE`
+   * may be asked again: the same purchase can only ever be paid once. Any
+   * other error is final. `validBefore` must be set.
+   */
+  sign(purchase: Purchase): Promise<Result<string, DispatchError>>;
+  /**
+   * How each ended, in order; null for one that is not final yet, or could not
+   * be read. An error when nothing could be.
+   */
+  readOutcomes(
+    purchases: readonly PurchaseCheck[],
+  ): Promise<Result<(PurchaseOutcome | null)[], DispatchError>>;
+  /** The contract behind an asset's symbol, so the Funding Check can match a payment with a purchase. */
+  contractOf(symbol: string): string | undefined;
+}
+
 /**
  * The chain-specific plugin seam (CONTEXT.md, ADR-0015): one implementation
  * per chain family, built so that adding a new one never requires changing
@@ -430,6 +465,9 @@ export interface ChainHandler<C extends Chain = Chain> {
 
   /** ADR-0054, optional: present only for a chain with a multisig Sender. See ApprovalCapability. */
   readonly approval?: ApprovalCapability<C>;
+
+  /** ADR-0071, optional. See PurchaseCapability. */
+  readonly purchases?: PurchaseCapability;
 
   /** What the Coordinator's Funding Check (ADR-0024) compares a claimed batch's required amount against. */
   getBalance(address: string, asset: string): Promise<Result<Balance, DispatchError>>;

@@ -61,6 +61,8 @@ import type {
   SetupCheckRecord,
   SignerKeyRecord,
 } from './dispatch-store.js';
+import { InMemoryPurchaseStore } from './in-memory-purchase-store.js';
+import type { PurchaseStore } from './purchase-store.js';
 
 /**
  * The fake ADR-0011 calls for: same interface as PostgresDispatchStore, no
@@ -89,8 +91,12 @@ export class InMemoryDispatchStore implements DispatchStore {
     { effects: TransactionEffects | null; readFailures: number; readAt: Date }
   >();
 
+  readonly purchases: PurchaseStore;
+
   /** Injectable so orchestration tests (e.g. the ABANDONED timeout) can control elapsed time deterministically. */
-  constructor(private readonly now: () => Date = () => new Date()) {}
+  constructor(private readonly now: () => Date = () => new Date()) {
+    this.purchases = new InMemoryPurchaseStore(now);
+  }
 
   findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null> {
     return Promise.resolve(

@@ -28,7 +28,7 @@ _Avoid_: Transaction (that's the broadcast unit a Call becomes, not the request 
 The convenience shape for a plain asset transfer — `recipient`/`asset`/`amount` — that the API layer translates into a Call (a native transfer or a known token-transfer encoding) before it ever reaches a Chain Handler. Every Payment is a Call; not every Call is a Payment.
 
 **Idempotency Key**:
-A client-supplied string, required on every Dispatch, that makes creating one a create-once operation: the same request sent again with its key returns the original Dispatch rather than creating a new one, and a different request with that key is refused (`IDEMPOTENCY_KEY_REUSED`). Scoped globally, not per-tenant (there is no tenant dimension here).
+A client-supplied string, required on every Dispatch and every Purchase, that makes creating one a create-once operation: the same request sent again with its key returns the original rather than creating a new one, and a different request with that key is refused (`IDEMPOTENCY_KEY_REUSED`). Scoped globally, not per-tenant (there is no tenant dimension here).
 
 **Funding Check**:
 A pre-flight check the Coordinator runs before forming an Execution Plan for a claimed batch: takes the claimed Dispatches oldest first, keeps a running total per payer and asset, and admits each Dispatch whose needs still fit the real balance (via the Chain Handler's `getBalance`, read once per batch). A Dispatch that does not fit fails whole, every item with a structured `INSUFFICIENT_FUNDS` error naming exactly which asset and how much more is needed, and the check goes on to the next Dispatch, so one oversized Dispatch never fails the others claimed with it (ADR-0068) — never discovered one `Call` at a time. Runs in the Coordinator's claim step, never on the `POST /v1/dispatch` ingest path. Each amount is checked against whoever actually pays it: the Sender, except for a Bulk Call's ERC-20 items, which spend the aggregator's own balance (ADR-0038). What sending costs beyond the payments (fees, and on Solana rent for new token accounts) is added to each Dispatch's native requirement, estimated for that Dispatch's Calls (ADR-0043, ADR-0068).
@@ -71,7 +71,7 @@ The Payments a caller's own system asked for, signed with a key neither the engi
 _Avoid_: Voucher, Intent, Payment File, Authorization
 
 **Purchase**:
-One x402 payment. The Signer signs it, the seller's facilitator sends it, and the engine only tracks it. Never a Dispatch: the engine sends nothing. Built in the Signer only so far (ADR-0071).
+One x402 payment. The Signer signs it, the seller's facilitator sends it, and the engine only tracks it. Never a Dispatch: the engine sends nothing. It is `queued`, then `signed` while the seller can take the money, and ends `settled`, `expired` or `failed` (ADR-0071).
 _Avoid_: x402 Dispatch, Order, Authorization
 
 **Signed Seller List**:

@@ -1,7 +1,13 @@
 import {
+  decodeFunctionData,
+  encodeAbiParameters,
+  encodeEventTopics,
+  hexToBigInt,
   keccak256,
+  parseAbi,
   parseTransaction,
   recoverTransactionAddress,
+  type Address,
   type Hex,
   type TransactionSerializedEIP1559,
 } from 'viem';
@@ -10,10 +16,20 @@ import { generatePrivateKey, privateKeyToAccount, sign } from 'viem/accounts';
 import { ok, type Result } from '../../../domain/result.js';
 import type { DispatchError } from '../../../domain/errors.js';
 import { SignerClient, type SignRequest, type SignResponse } from '../../../signer/client.js';
+import { purchaseDigest, type PurchaseRequest } from '../../../signer/purchase.js';
 
 export const FAKE_CHAIN_ID = 84532;
 const BASE_FEE = 1_000_000n;
+/** The public Base RPC's limit on one log search. */
+const LOG_LIMIT_BLOCKS = 200n;
 
+const TOKEN_ABI = parseAbi([
+  'function balanceOf(address account) view returns (uint256)',
+  'function authorizationState(address authorizer, bytes32 nonce) view returns (bool)',
+  'event AuthorizationUsed(address indexed authorizer, bytes32 indexed nonce)',
+]);
+
+type LogSearch = { address: string; fromBlock: Hex; toBlock: Hex; topics: (Hex | null)[] };
 type Mined = { hash: Hex; from: string; nonce: number; to: string; value: bigint; ours: boolean };
 
 /**
@@ -35,6 +51,13 @@ export class FakeBaseChain {
   refuseSends: string | null = null;
   /** Runs before each `eth_sendRawTransaction` is answered. */
   beforeSend: () => void = () => {};
+  /** What `latest` and `safe` name. Seconds, as on the chain. */
+  latest = { number: 1n, timestamp: 1n };
+  safe = { number: 1n, timestamp: 1n };
+  /** When true, every log search is refused, as by an RPC that serves none. */
+  refuseLogs = false;
+  /** The first block of each log search, in order. */
+  readonly logSearches: bigint[] = [];
   private readonly nonces = new Map<string, number>();
   private readonly pool = new Map<string, Map<number, { hash: Hex; raw: Hex }>>();
   private readonly receipts = new Map<Hex, Mined>();
@@ -42,6 +65,9 @@ export class FakeBaseChain {
   readonly sent: { hash: Hex; raw: Hex; nonce: number }[] = [];
   private readonly sentBy = new Map<string, string>();
   private outsiderCount = 0;
+  private readonly tokenBalances = new Map<string, bigint>();
+  /** EIP-3009 authorizations a token has taken, by payer and nonce. */
+  private readonly authorizations = new Map<string, { block: bigint; hash: Hex }>();
 
   nonceOf(address: string): number {
     return this.nonces.get(address.toLowerCase()) ?? 0;
@@ -57,6 +83,17 @@ export class FakeBaseChain {
       this.record({ hash, from, nonce, to: '0xoutsider', value: 0n, ours: false });
     }
     this.minePooled(from);
+  }
+
+  setTokenBalance(token: string, holder: string, balance: bigint): void {
+    this.tokenBalances.set(`${token} ${holder}`.toLowerCase(), balance);
+  }
+
+  /** Someone else sends a payment `payer` only signed (EIP-3009): their transaction, so the payer's own nonce stays. */
+  takeAuthorization(payer: string, nonce: Hex, block: bigint): Hex {
+    const hash = keccak256(nonce);
+    this.authorizations.set(`${payer} ${nonce}`.toLowerCase(), { block, hash });
+    return hash;
   }
 
   /** The network forgets every pooled transaction of `address`, or the one at `nonce`. */
@@ -124,7 +161,13 @@ export class FakeBaseChain {
         return { result: hex(pending) };
       }
       case 'eth_getBlockByNumber':
-        return { result: block() };
+        return { result: block(params[0] === 'safe' ? this.safe : this.latest) };
+      case 'eth_blockNumber':
+        return { result: hex(this.latest.number) };
+      case 'eth_call':
+        return this.call(params[0] as { to: string; data: Hex }, params[1] as string);
+      case 'eth_getLogs':
+        return this.logs(params[0] as LogSearch);
       case 'eth_estimateGas':
         return { result: hex(21_000) };
       case 'eth_getBalance':
@@ -150,6 +193,56 @@ export class FakeBaseChain {
       default:
         return { error: { code: -32601, message: `fake chain: no ${method}` } };
     }
+  }
+
+  private call({ to, data }: { to: string; data: Hex }, at: string) {
+    const { functionName, args } = decodeFunctionData({ abi: TOKEN_ABI, data });
+    if (functionName === 'balanceOf') {
+      const balance = this.tokenBalances.get(`${to} ${args[0]}`.toLowerCase()) ?? 0n;
+      return { result: encodeAbiParameters([{ type: 'uint256' }], [balance]) };
+    }
+    const taken = this.authorizations.get(`${args[0]} ${args[1]}`.toLowerCase());
+    const block = at.startsWith('0x') ? hexToBigInt(at as Hex) : this.latest.number;
+    return {
+      result: encodeAbiParameters(
+        [{ type: 'bool' }],
+        [taken !== undefined && taken.block <= block],
+      ),
+    };
+  }
+
+  private logs({ address, fromBlock, toBlock, topics }: LogSearch) {
+    const from = hexToBigInt(fromBlock);
+    const to = hexToBigInt(toBlock);
+    this.logSearches.push(from);
+    if (this.refuseLogs) return { error: { code: -32601, message: 'eth_getLogs is not served' } };
+    if (to - from >= LOG_LIMIT_BLOCKS) {
+      return { error: { code: -32614, message: 'eth_getLogs is limited to a 200 range' } };
+    }
+    const found = [...this.authorizations].flatMap(([key, { block, hash }]) => {
+      const [authorizer, nonce] = key.split(' ') as [Hex, Hex];
+      const own = encodeEventTopics({
+        abi: TOKEN_ABI,
+        eventName: 'AuthorizationUsed',
+        args: { authorizer, nonce },
+      });
+      const matches = topics.every((topic, i) => topic === null || topic === own[i]);
+      if (!matches || block < from || block > to) return [];
+      return [
+        {
+          address,
+          topics: own,
+          data: '0x',
+          blockNumber: hex(block),
+          blockHash: ZERO_HASH,
+          transactionHash: hash,
+          transactionIndex: '0x0',
+          logIndex: '0x0',
+          removed: false,
+        },
+      ];
+    });
+    return { result: found };
   }
 
   private async send(
@@ -233,17 +326,26 @@ export class KeySigner extends SignerClient {
     ]);
     return ok({ signature: signature.toString('base64') });
   }
+
+  override async signPurchase(
+    address: Address,
+    purchase: PurchaseRequest,
+  ): Promise<Result<Hex, DispatchError>> {
+    const hash = purchaseDigest(purchase, address);
+    if (!hash) throw new Error(`the fake Signer has no token ${purchase.asset}`);
+    return ok(await sign({ hash, privateKey: this.key, to: 'hex' }));
+  }
 }
 
 const hex = (n: number | bigint) => `0x${n.toString(16)}`;
 const ZERO_HASH = `0x${'0'.repeat(64)}`;
 
-function block() {
+function block({ number, timestamp }: { number: bigint; timestamp: bigint }) {
   return {
-    number: '0x1',
+    number: hex(number),
     hash: ZERO_HASH,
     parentHash: ZERO_HASH,
-    timestamp: '0x1',
+    timestamp: hex(timestamp),
     baseFeePerGas: hex(BASE_FEE),
     gasLimit: hex(30_000_000),
     gasUsed: '0x0',

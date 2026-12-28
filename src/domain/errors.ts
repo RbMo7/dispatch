@@ -28,7 +28,15 @@ export type DispatchErrorCode =
   /** ADR-0070: this Sender's key pays only from a signed payment list, and the request has none. */
   | 'SIGNED_PAYMENTS_REQUIRED'
   /** ADR-0070: the request's signed payment list cannot be used. */
-  | 'INVALID_SIGNED_PAYMENTS';
+  | 'INVALID_SIGNED_PAYMENTS'
+  /** ADR-0071: a seller's price the engine cannot pay: another scheme, method, network or token. */
+  | 'UNSUPPORTED_PURCHASE'
+  /** ADR-0071: the request's signed seller list cannot be used for this purchase. */
+  | 'INVALID_SELLER_LIST'
+  /** ADR-0071: this Sender's key signs no purchases. */
+  | 'PURCHASES_NOT_ALLOWED'
+  /** ADR-0071: the worker did not get it signed in time. Never signed, so nothing can be taken for it. */
+  | 'PURCHASE_TIMED_OUT';
 
 export type DispatchError = {
   code: DispatchErrorCode;
