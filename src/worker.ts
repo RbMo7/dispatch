@@ -1,3 +1,6 @@
+import { setMaxListeners } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { approvalLoop as runApprovalLoop } from './approval-loop.js';
 import {
   loadAssetRegistry,
@@ -20,6 +23,7 @@ import { CHECKS } from './setup/checks.js';
 import { planChecks, runPlanned } from './setup/run.js';
 import { setupChecksLoop as runSetupChecksLoop } from './setup-checks-loop.js';
 import { signerKeysLoop as runSignerKeysLoop } from './signer-keys-loop.js';
+import { keepWorkerLock, tryWorkerLock, waitForWorkerLock } from './worker-lock.js';
 
 /**
  * How many queued/pending rows one tick claims or checks — a bounded batch
@@ -44,13 +48,45 @@ const REWATCH_INTERVAL_MS = 5 * 60_000;
  */
 const SHUTDOWN_FORCE_EXIT_MS = 30_000;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+let running = true;
+const stopping = new AbortController();
+// Every loop's sleep listens for it.
+setMaxListeners(0, stopping.signal);
+
+/** Ends early when the worker is told to stop, so a new worker waiting for the lock is not kept waiting. */
+async function sleep(ms: number): Promise<void> {
+  await delay(ms, undefined, { signal: stopping.signal }).catch(() => {});
 }
+
+function shutdown(signal: string): void {
+  logger.info({ signal }, 'worker shutting down');
+  running = false;
+  stopping.abort();
+  setTimeout(() => {
+    logger.error(
+      { signal, timeoutMs: SHUTDOWN_FORCE_EXIT_MS },
+      'graceful shutdown timed out, forcing exit',
+    );
+    process.exit(1);
+  }, SHUTDOWN_FORCE_EXIT_MS);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 if (!(config.rejectedRetentionDays > 0)) {
   throw new Error('REJECTED_RETENTION_DAYS must be a positive number of days');
 }
+
+// ADR-0041: before a handler reads a nonce or anything is claimed, be the only worker.
+const lockDeps = {
+  tryLock: () => tryWorkerLock(config.databaseUrl),
+  isRunning: () => running,
+  sleep,
+  logger,
+};
+const workerLock = await waitForWorkerLock(lockDeps);
+if (!workerLock) process.exit(0);
 
 const store = new PostgresDispatchStore(db);
 const signer = workerSignerClient();
@@ -76,23 +112,6 @@ await coordinator.assignUnassignedDispatches();
 // sent before a crash, which recovery will send.
 await coordinator.restoreReservations();
 await coordinator.reportWorkOnDisabledChains();
-
-let running = true;
-
-function shutdown(signal: string): void {
-  logger.info({ signal }, 'worker shutting down');
-  running = false;
-  setTimeout(() => {
-    logger.error(
-      { signal, timeoutMs: SHUTDOWN_FORCE_EXIT_MS },
-      'graceful shutdown timed out, forcing exit',
-    );
-    process.exit(1);
-  }, SHUTDOWN_FORCE_EXIT_MS);
-}
-
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 /**
  * issue 12: claims new Relay Dispatches and advances whatever's already
@@ -142,7 +161,9 @@ async function senderLoop(sender: SenderRef): Promise<void> {
 async function rewatchLoop(): Promise<void> {
   while (running) {
     try {
-      await coordinator.rewatchAbandonedTransactions(BATCH_LIMIT);
+      // Page after page until every one has been looked at: a large batch is given up on all at once.
+      const since = new Date();
+      while (running && (await coordinator.rewatchAbandonedTransactions(BATCH_LIMIT, since)));
     } catch (cause) {
       logger.error({ err: cause }, 'worker rewatch tick failed');
     }
@@ -151,12 +172,6 @@ async function rewatchLoop(): Promise<void> {
   }
 }
 
-/**
- * base-chain-handler issue 07: the reorg safety net's own separate,
- * low-frequency self-scheduling loop — mirrors rewatchLoop's shape
- * exactly, for the same reason (a genuinely different, much slower
- * cadence than the main poll loop).
- */
 /**
  * #20 (ADR-0041): resumes claims a crashed worker left half-done — a
  * claim counts as stale after 5 minutes, so checking once a minute is
@@ -195,10 +210,20 @@ async function pruneRejectedLoop(): Promise<void> {
   }
 }
 
+/**
+ * base-chain-handler issue 07: the reorg safety net's own separate,
+ * low-frequency self-scheduling loop — mirrors rewatchLoop's shape
+ * exactly, for the same reason (a genuinely different, much slower
+ * cadence than the main poll loop).
+ */
 async function reorgRecheckLoop(): Promise<void> {
   while (running) {
     try {
-      await coordinator.recheckRecentlyConfirmedTransactions(BATCH_LIMIT);
+      const since = new Date();
+      while (
+        running &&
+        (await coordinator.recheckRecentlyConfirmedTransactions(BATCH_LIMIT, since))
+      );
     } catch (cause) {
       logger.error({ err: cause }, 'worker reorg-recheck tick failed');
     }
@@ -269,6 +294,13 @@ function effectsLoop(): Promise<void> {
     sleep,
   });
 }
+
+/** ADR-0041: stops this worker at once if another took over while its database connection was down. */
+void keepWorkerLock(workerLock, lockDeps).then((kept) => {
+  if (kept) return;
+  logger.error('another worker has taken over; stopping. Run one worker per engine');
+  process.exit(1);
+});
 
 logger.info(
   {

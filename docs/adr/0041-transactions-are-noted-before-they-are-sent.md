@@ -1,5 +1,7 @@
 # Transactions are written down before they are sent
 
+Amended 2026-12-27: replacements are written in one step, and only one worker runs per database.
+
 The Coordinator used to broadcast first and save the Transaction row afterwards. Two things went wrong with that order:
 
 - **Crash.** If the process died between the two steps, a transaction could be on-chain with no record of it. The item showed `queued` forever, and nobody could tell whether money had moved.
@@ -21,11 +23,13 @@ Related gaps:
 - **`ALREADY_KNOWN`.** A node answering that it already has the bytes is ambiguous, never a refusal. So is any later refusal of a Relay after an ambiguous attempt ("nonce too low" can mean it already landed).
 - **Relay reclaim** requires that no Transaction row exists at all, not merely an unwritten link, so a crash between the Relay's two writes can't produce a second row. A claim with no `claimedAt` (from before this change) counts as stale.
 - **Stale claims.** Dispatches and Relay Dispatches record `claimedAt`. A claim still `broadcasting` 5 minutes later with items that have no row is reclaimed, and only those items are processed. An item with no row was never sent, because nothing is sent without a row first, so this can't pay twice.
+- **Replacing is one step (2026-12-27).** A fee bump, a resend after a taken nonce and a resubmission after expiry each write the new rows and retire the old ones in one database transaction (`replaceTransactions`), which locks the old rows and does nothing unless all of them are still `PENDING`. When it does nothing, nothing is sent. Before, a database error partway through a Bulk Call's members could leave some of them on the old transaction and some on the new, and both could pay.
+- **One worker per database (2026-12-27).** The worker takes a Postgres advisory lock before it reads a nonce or claims anything, and a second worker waits for it, so a new one can start before the old one has stopped. Two workers would assign the same Base nonces, and both could resubmit the same expired Solana payment. The lock is held by an open transaction on its own connection, not by the session: that also works through a pooler such as PgBouncer, and it ends with the process. When the connection drops the worker takes the lock again, and stops if another worker has it.
 
 ## Consequences
 
 - **Required interface method.** `transactionHash` is required, unlike the optional methods of ADR-0037 and ADR-0038, because the Coordinator can't write the row first without it. Both chains compute it locally: Base as `keccak256` of the bytes, Solana as its first signature. It is purely additive to the Solana handler.
 - **Solana after a crash** (resolved by ADR-0042). A Solana transaction written down, never sent, and then followed by a crash ends `abandoned` rather than `failed`. The in-memory blockhash record that proves expiry doesn't survive a restart. That is never wrong about money.
 - **Solana re-sign and then an ambiguous failure** (resolved by ADR-0042: the handler no longer re-signs). If Solana re-signs with a fresh blockhash and the send then fails ambiguously, the row keeps the old hash. The re-signed version could land unrecorded. It's rare, and fixing it needs a change to Solana's error shape.
-- **A nonce assigned but never written.** A Base nonce assigned by `sign` whose row can't be written (the database is failing right then) is a gap until the next restart. Seeding from rows then reuses it, since no row holds it.
+- **A nonce assigned but never written.** A Base nonce assigned by `sign` whose row can't be written (the database is failing right then) is handed back at once (ADR-0039).
 - **Funding Check on reclaim.** Reclaimed items skip the Funding Check (it ran at the original claim), and their broadcast answers for any shortfall.

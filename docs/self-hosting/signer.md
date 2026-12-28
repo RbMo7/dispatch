@@ -289,7 +289,7 @@ To rotate the token:
 2. Set the new token on the Signer and restart it.
 3. Set the new token on the worker and start it.
 
-While the two disagree, every signing request gets `401`, and each Call the worker tries to sign fails with `SIGNER_UNREACHABLE`. Stopping the worker first means no Call fails during the change.
+While the two disagree, every signing request gets `401`, and nothing is sent. The worker tries again for up to an hour, then the Calls fail with `SIGNER_UNREACHABLE`. Stopping the worker first means no Call waits or fails during the change.
 
 ## 6. Place the Signer on a private network
 
@@ -431,13 +431,13 @@ Alert on these:
 
 ## 10. Troubleshoot from the engine's side
 
-When a Call's first signing fails, the Call is `FAILED` with a structured error in its item's `error` field, and the worker logs `call(s) failed`. Nothing was sent, so after you fix the cause, submit the payment again with a new `Idempotency-Key`.
+When the Signer refuses a Call, the Call is `FAILED` with a structured error in its item's `error` field, and the worker logs `call(s) not signed`. Nothing was sent, so after you fix the cause, submit the payment again with a new `Idempotency-Key`.
 
 `SIGNER_REFUSED` means the policy refused the transaction. The message is `signer refused: <reason>`, with the same reason as the audit line. It is definite. The Call is `FAILED` and never retried. A refused Base fee-bump stops bumping, and the original transaction is still tracked. A refused Solana resubmission fails the Call.
 
 For a payment from a signed list, `not signed yet; asked for again later` in the worker's log means the Signer is waiting for an earlier transaction to become impossible, or cannot reach its own RPC. The item stays `broadcasting`, and the engine asks again every few minutes. If it lasts longer than half an hour, check `SIGNER_BASE_RPC_URL` or `SIGNER_SOLANA_RPC_URL`: the Signer's stderr has the RPC's error.
 
-`SIGNER_UNREACHABLE` covers every other Signer failure. Its message names the cause:
+`SIGNER_UNREACHABLE` covers every other Signer failure. The worker logs `outage before anything was sent; this dispatch is tried again` and tries again for up to an hour, so a payment goes out by itself once you fix the cause. After that the Call is `FAILED`. The message names the cause:
 
 | Message | Cause |
 | --- | --- |

@@ -221,7 +221,7 @@ describe('Coordinator.processQueuedDispatches', () => {
 
   it('records a Call failure when prepare fails, without ever calling sign', async () => {
     const { store, handler, coordinator } = setup();
-    handler.prepare.mockResolvedValueOnce(err({ code: 'RPC_UNAVAILABLE', message: 'rpc down' }));
+    handler.prepare.mockResolvedValueOnce(err({ code: 'CHAIN_REJECTED', message: 'bad call' }));
     const dispatch = await store.createDispatch({
       chain: 'solana',
       idempotencyKey: 'key-1',
@@ -234,12 +234,12 @@ describe('Coordinator.processQueuedDispatches', () => {
     expect(handler.sign).not.toHaveBeenCalled();
     const [transaction] = await store.listTransactions(dispatch.id);
     expect(transaction?.status).toBe('FAILED');
-    expect(transaction?.error).toEqual({ code: 'RPC_UNAVAILABLE', message: 'rpc down' });
+    expect(transaction?.error).toEqual({ code: 'CHAIN_REJECTED', message: 'bad call' });
   });
 
   it('records a Call failure when sign fails, without ever calling broadcast', async () => {
     const { store, handler, coordinator } = setup();
-    handler.sign.mockResolvedValueOnce(err({ code: 'SIGNER_UNREACHABLE', message: 'no signer' }));
+    handler.sign.mockResolvedValueOnce(err({ code: 'SIGNER_REFUSED', message: 'over the cap' }));
     const dispatch = await store.createDispatch({
       chain: 'solana',
       idempotencyKey: 'key-1',
@@ -252,7 +252,7 @@ describe('Coordinator.processQueuedDispatches', () => {
     expect(handler.broadcast).not.toHaveBeenCalled();
     const [transaction] = await store.listTransactions(dispatch.id);
     expect(transaction?.status).toBe('FAILED');
-    expect(transaction?.error).toEqual({ code: 'SIGNER_UNREACHABLE', message: 'no signer' });
+    expect(transaction?.error).toEqual({ code: 'SIGNER_REFUSED', message: 'over the cap' });
   });
 
   it('fails a Call the Signer refuses (SIGNER_REFUSED) and never signs it again on later ticks', async () => {
@@ -388,7 +388,7 @@ describe('Coordinator bundling (solana-chain-handler issue 13)', () => {
         ok(items.map((_item, callIndex) => ({ callIndex, unsignedTransaction: 'bundle-1' }))),
       ),
     );
-    handler.sign.mockResolvedValueOnce(err({ code: 'SIGNER_UNREACHABLE', message: 'no signer' }));
+    handler.sign.mockResolvedValueOnce(err({ code: 'SIGNER_REFUSED', message: 'over the cap' }));
     const dispatch = await store.createDispatch({
       chain: 'solana',
       idempotencyKey: 'key-1',
@@ -402,12 +402,12 @@ describe('Coordinator bundling (solana-chain-handler issue 13)', () => {
     expect(handler.broadcast).not.toHaveBeenCalled();
     const transactions = await store.listTransactions(dispatch.id);
     expect(transactions.map((t) => t.status)).toEqual(['FAILED', 'FAILED']);
-    expect(transactions[0]?.error).toEqual({ code: 'SIGNER_UNREACHABLE', message: 'no signer' });
+    expect(transactions[0]?.error).toEqual({ code: 'SIGNER_REFUSED', message: 'over the cap' });
   });
 
   it('fails every still-valid Call in the claimed batch when prepare itself fails', async () => {
     const { store, handler, coordinator } = setup();
-    handler.prepare.mockResolvedValueOnce(err({ code: 'RPC_UNAVAILABLE', message: 'rpc down' }));
+    handler.prepare.mockResolvedValueOnce(err({ code: 'CHAIN_REJECTED', message: 'bad call' }));
     const dispatchA = await store.createDispatch({
       chain: 'solana',
       idempotencyKey: 'key-a',
@@ -427,7 +427,7 @@ describe('Coordinator bundling (solana-chain-handler issue 13)', () => {
     const [txB] = await store.listTransactions(dispatchB.id);
     expect(txA?.status).toBe('FAILED');
     expect(txB?.status).toBe('FAILED');
-    expect(txA?.error).toEqual({ code: 'RPC_UNAVAILABLE', message: 'rpc down' });
+    expect(txA?.error).toEqual({ code: 'CHAIN_REJECTED', message: 'bad call' });
   });
 });
 
@@ -554,7 +554,9 @@ describe('Coordinator Funding Check', () => {
 
     it('fails every Call of the chain when the cost itself cannot be estimated', async () => {
       const { store, handler, coordinator, networkCost } = withNetworkCost('0');
-      networkCost.mockResolvedValueOnce(err({ code: 'RPC_UNAVAILABLE', message: 'rpc down' }));
+      networkCost.mockResolvedValueOnce(
+        err({ code: 'CHAIN_REJECTED', message: 'no such account' }),
+      );
       const dispatch = await store.createDispatch({
         chain: 'solana',
         idempotencyKey: 'nc-4',
@@ -566,8 +568,8 @@ describe('Coordinator Funding Check', () => {
 
       expect(handler.validateCall).not.toHaveBeenCalled();
       expect((await store.listTransactions(dispatch.id)).map((t) => t.error?.code)).toEqual([
-        'RPC_UNAVAILABLE',
-        'RPC_UNAVAILABLE',
+        'CHAIN_REJECTED',
+        'CHAIN_REJECTED',
       ]);
     });
   });
@@ -740,14 +742,16 @@ describe('Coordinator Funding Check', () => {
         (_calls: Call[], _sender: string): Promise<Result<Balance, DispatchError>> =>
           Promise.resolve(ok({ asset: 'SOL', amount: '1' })),
       );
-      networkCost.mockResolvedValueOnce(err({ code: 'RPC_UNAVAILABLE', message: 'rpc down' }));
+      networkCost.mockResolvedValueOnce(
+        err({ code: 'CHAIN_REJECTED', message: 'no such account' }),
+      );
       Object.assign(handler, { networkCost });
       const first = await dispatch([paymentItem('SOL', '10'), solanaItem]);
       const second = await dispatch([paymentItem('SOL', '10')]);
 
       await coordinator.processQueuedDispatches(10);
 
-      expect(await outcome(first.id)).toEqual(['RPC_UNAVAILABLE', 'RPC_UNAVAILABLE']);
+      expect(await outcome(first.id)).toEqual(['CHAIN_REJECTED', 'CHAIN_REJECTED']);
       expect(await outcome(second.id)).toEqual(['sent']);
     });
 
@@ -756,7 +760,7 @@ describe('Coordinator Funding Check', () => {
       handler.getBalance.mockImplementation((_address: string, asset: string) =>
         Promise.resolve(
           asset === 'USDC'
-            ? err({ code: 'RPC_UNAVAILABLE', message: 'rpc down' })
+            ? err({ code: 'CHAIN_REJECTED', message: 'no such account' })
             : ok({ asset, amount: '100' }),
         ),
       );
@@ -766,9 +770,9 @@ describe('Coordinator Funding Check', () => {
 
       await coordinator.processQueuedDispatches(10);
 
-      expect(await outcome(first.id)).toEqual(['RPC_UNAVAILABLE', 'RPC_UNAVAILABLE']);
+      expect(await outcome(first.id)).toEqual(['CHAIN_REJECTED', 'CHAIN_REJECTED']);
       expect(await outcome(solOnly.id)).toEqual(['sent']);
-      expect(await outcome(third.id)).toEqual(['RPC_UNAVAILABLE']);
+      expect(await outcome(third.id)).toEqual(['CHAIN_REJECTED']);
       expect(handler.getBalance.mock.calls.map(([, asset]) => asset).sort()).toEqual([
         'SOL',
         'USDC',
@@ -793,7 +797,9 @@ describe('Coordinator Funding Check', () => {
 
   it('fails the affected Calls when getBalance itself fails, rather than proceeding unverified', async () => {
     const { store, handler, coordinator } = setup();
-    handler.getBalance.mockResolvedValueOnce(err({ code: 'RPC_UNAVAILABLE', message: 'rpc down' }));
+    handler.getBalance.mockResolvedValueOnce(
+      err({ code: 'CHAIN_REJECTED', message: 'no such account' }),
+    );
     const dispatch = await store.createDispatch({
       chain: 'solana',
       idempotencyKey: 'key-1',
@@ -806,7 +812,7 @@ describe('Coordinator Funding Check', () => {
     expect(handler.validateCall).not.toHaveBeenCalled();
     const [transaction] = await store.listTransactions(dispatch.id);
     expect(transaction?.status).toBe('FAILED');
-    expect(transaction?.error).toEqual({ code: 'RPC_UNAVAILABLE', message: 'rpc down' });
+    expect(transaction?.error).toEqual({ code: 'CHAIN_REJECTED', message: 'no such account' });
   });
 });
 
@@ -2519,5 +2525,118 @@ describe('Coordinator.reportWorkOnDisabledChains (#57)', () => {
     await coordinator.reportWorkOnDisabledChains();
 
     expect(lines).toEqual([expect.objectContaining({ level: 40, chain: 'solana', waiting: 2 })]);
+  });
+});
+
+describe('an outage before anything is sent (ADR-0072)', () => {
+  const signerDown = { code: 'SIGNER_UNREACHABLE' as const, message: 'no signer' };
+  const RPC_DOWN = err({ code: 'RPC_UNAVAILABLE' as const, message: 'rpc down' });
+  const SIGNER_DOWN = err(signerDown);
+  const item = (name: string): DispatchItem<'solana'> => ({
+    call: { ...solanaCall, programId: name },
+    payment: { recipient: name, asset: 'SOL', amount: '0' },
+  });
+  const statusesOf = async (store: InMemoryDispatchStore, id: string) =>
+    (await store.listTransactions(id)).map((t) => t.status);
+  const submit = (store: InMemoryDispatchStore, ...names: string[]) =>
+    store.createDispatch({
+      chain: 'solana',
+      idempotencyKey: crypto.randomUUID(),
+      items: names.map(item),
+      retryPolicy: false,
+    });
+
+  it.each([
+    ['prepare', RPC_DOWN],
+    ['getBalance', RPC_DOWN],
+    ['sign', SIGNER_DOWN],
+  ] as const)('%s unreachable: waits, then pays once', async (method, down) => {
+    const { store, handler, coordinator, advance } = setup();
+    (handler[method] as ReturnType<typeof vi.fn>).mockResolvedValueOnce(down);
+    const dispatch = await submit(store, 'a');
+
+    await coordinator.processQueuedDispatches(10);
+    expect(await statusesOf(store, dispatch.id)).toEqual([]);
+    expect((await store.getDispatch(dispatch.id))?.status).toBe('queued');
+
+    advance(14_000);
+    await coordinator.processQueuedDispatches(10);
+    expect(handler.broadcast).not.toHaveBeenCalled();
+
+    advance(1_000);
+    await coordinator.processQueuedDispatches(10);
+    await coordinator.processQueuedDispatches(10);
+    expect(await statusesOf(store, dispatch.id)).toEqual(['PENDING']);
+    expect(handler.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails with the outage once it has lasted an hour, trying less and less often', async () => {
+    const { store, handler, coordinator, advance } = setup();
+    handler.sign.mockResolvedValue(SIGNER_DOWN);
+    const dispatch = await submit(store, 'a');
+
+    for (let second = 0; second < 59 * 60; second++) {
+      await coordinator.processQueuedDispatches(10);
+      advance(1_000);
+    }
+    expect(await statusesOf(store, dispatch.id)).toEqual([]);
+    expect(handler.sign.mock.calls.length).toBeLessThan(20);
+
+    advance(5 * 60_000);
+    await coordinator.processQueuedDispatches(10);
+    const [transaction] = await store.listTransactions(dispatch.id);
+    expect(transaction).toMatchObject({ status: 'FAILED', error: signerDown });
+    expect(handler.broadcast).not.toHaveBeenCalled();
+  });
+
+  it('never sends again a Call that went out before the outage', async () => {
+    const { store, handler, coordinator, advance } = setup();
+    handler.sign.mockResolvedValueOnce(ok('signed-a')).mockResolvedValueOnce(SIGNER_DOWN);
+    const dispatch = await submit(store, 'a', 'b');
+
+    await coordinator.processQueuedDispatches(10);
+    expect((await store.listTransactions(dispatch.id)).map((t) => t.callIndex)).toEqual([0]);
+
+    advance(6 * 60_000);
+    await coordinator.processQueuedDispatches(10);
+    await coordinator.reclaimStaleClaims(10);
+    await coordinator.processQueuedDispatches(10);
+
+    expect((await store.listTransactions(dispatch.id)).map((t) => t.callIndex)).toEqual([0, 1]);
+    expect(handler.broadcast).toHaveBeenCalledTimes(2);
+  });
+
+  it('a Call the RPC times out on every time holds up only its own Dispatch', async () => {
+    const { store, handler, coordinator, advance } = setup();
+    const prepare = handler.prepare.getMockImplementation()!;
+    handler.prepare.mockImplementation((items, sender) =>
+      items.some((call) => (call as SolanaCall).programId === 'poison')
+        ? Promise.resolve(RPC_DOWN)
+        : prepare(items, sender),
+    );
+    const poison = await submit(store, 'poison');
+    const good = await submit(store, 'good');
+
+    await coordinator.processQueuedDispatches(10);
+    expect(await statusesOf(store, good.id)).toEqual([]);
+    advance(15_000);
+    await coordinator.processQueuedDispatches(10);
+
+    expect(await statusesOf(store, good.id)).toEqual(['PENDING']);
+    expect(await statusesOf(store, poison.id)).toEqual([]);
+  });
+
+  it('can be cancelled while it waits, and is then never sent', async () => {
+    const { store, handler, coordinator, advance } = setup();
+    handler.prepare.mockResolvedValueOnce(RPC_DOWN);
+    const dispatch = await submit(store, 'a');
+    await coordinator.processQueuedDispatches(10);
+
+    await store.cancelDispatch(dispatch.id, { tokenKind: 'operator', reason: null });
+    advance(60_000);
+    await coordinator.processQueuedDispatches(10);
+
+    expect(handler.sign).not.toHaveBeenCalled();
+    expect((await store.getDispatch(dispatch.id))?.status).toBe('cancelled');
   });
 });

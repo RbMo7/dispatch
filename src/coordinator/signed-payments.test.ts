@@ -179,20 +179,54 @@ describe('sending from a signed payment list (ADR-0070)', () => {
     await coordinator.processQueuedDispatches(10);
     handler.status = 'EXPIRED';
 
-    for (const code of ['SIGNER_NOT_YET', 'ALREADY_SENT'] as const) {
-      handler.sign.mockResolvedValueOnce(failure(code));
-      await coordinator.pollPendingTransactions(10);
-      expect(await states(id)).toEqual([
-        [0, 'PENDING', undefined],
-        [1, 'PENDING', undefined],
-      ]);
-    }
+    handler.sign.mockResolvedValueOnce(failure('SIGNER_NOT_YET'));
+    await coordinator.pollPendingTransactions(10);
+    expect(await states(id)).toEqual([
+      [0, 'PENDING', undefined],
+      [1, 'PENDING', undefined],
+    ]);
     await coordinator.pollPendingTransactions(10);
 
     expect(handler.sign.mock.lastCall?.[2]).toEqual([{ list: 'list', items: [0, 1] }]);
     expect(handler.broadcast).toHaveBeenLastCalledWith(
       expect.stringMatching(/^signed:bundle-[1-9]/),
     );
+  });
+});
+
+describe('an expired transaction the Signer says was already sent (ADR-0070)', () => {
+  const abandoned = async () => {
+    const world = setup();
+    const { id } = await world.dispatch('list', pay(1), pay(2));
+    await world.coordinator.processQueuedDispatches(10);
+    world.handler.status = 'EXPIRED';
+    world.handler.sign.mockResolvedValue(failure('ALREADY_SENT', 'signer: it was already sent'));
+    await world.coordinator.pollPendingTransactions(10);
+    return { ...world, id };
+  };
+
+  it('is abandoned with that error, and the Signer is not asked again', async () => {
+    const { handler, coordinator, states, id } = await abandoned();
+    await coordinator.pollPendingTransactions(10);
+    await coordinator.rewatchAbandonedTransactions(10);
+
+    expect(await states(id)).toEqual([
+      [0, 'ABANDONED', 'ALREADY_SENT'],
+      [1, 'ABANDONED', 'ALREADY_SENT'],
+    ]);
+    expect(handler.sign).toHaveBeenCalledTimes(2);
+    expect(handler.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it('is confirmed when it turns out to be the one that landed', async () => {
+    const { handler, coordinator, states, id } = await abandoned();
+    handler.status = 'CONFIRMED';
+    await coordinator.rewatchAbandonedTransactions(10);
+
+    expect(await states(id)).toEqual([
+      [0, 'CONFIRMED', undefined],
+      [1, 'CONFIRMED', undefined],
+    ]);
   });
 });
 

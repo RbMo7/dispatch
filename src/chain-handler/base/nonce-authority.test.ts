@@ -43,16 +43,58 @@ describe('NonceCounter', () => {
     expect(counter.peek()).toBe(15);
   });
 
-  it('release hands a nonce back only when it is the most recently assigned one (#24)', () => {
+  it('release hands back the most recently assigned nonce as if it was never assigned (#24)', () => {
     const counter = new NonceCounter(5);
-    const first = counter.assignNext(); // 5
-    const second = counter.assignNext(); // 6
+    counter.assignNext(); // 5
+    counter.assignNext(); // 6
 
-    expect(counter.release(first)).toBe(false); // 6 is already out: releasing 5 would reuse it under 6
-    expect(counter.peek()).toBe(7);
-
-    expect(counter.release(second)).toBe(true);
+    expect(counter.release(6)).toBe(true);
     expect(counter.peek()).toBe(6);
-    expect(counter.assignNext()).toBe(6); // reused — the gap never forms
+    expect(counter.isGap(6)).toBe(false);
+    expect(counter.assignNext()).toBe(6);
+  });
+
+  it('release of an earlier nonce is a gap, which the next assignments fill lowest first', () => {
+    const counter = new NonceCounter(5);
+    for (let i = 0; i < 4; i++) counter.assignNext(); // 5 to 8
+
+    expect(counter.release(7)).toBe(true);
+    expect(counter.release(5)).toBe(true);
+    expect(counter.isGap(5)).toBe(true);
+    expect(counter.peek()).toBe(9);
+
+    expect([counter.assignNext(), counter.assignNext(), counter.assignNext()]).toEqual([5, 7, 9]);
+  });
+
+  it('releasing every nonce down from the top leaves no gap', () => {
+    const counter = new NonceCounter(5);
+    for (let i = 0; i < 3; i++) counter.assignNext(); // 5 to 7
+
+    counter.release(5);
+    counter.release(6);
+    counter.release(7);
+
+    expect(counter.peek()).toBe(5);
+    expect(counter.isGap(5)).toBe(false);
+    expect(counter.assignNext()).toBe(5);
+    expect(counter.assignNext()).toBe(6);
+  });
+
+  it('never takes back a nonce it did not assign', () => {
+    const counter = new NonceCounter(5);
+    expect(counter.release(5)).toBe(false);
+    expect(counter.assignNext()).toBe(5);
+  });
+
+  it('forgets a gap the chain has moved past', () => {
+    const counter = new NonceCounter(5);
+    for (let i = 0; i < 4; i++) counter.assignNext(); // 5 to 8
+    counter.release(5);
+    counter.release(7);
+
+    counter.advanceTo(6); // something used 5
+
+    expect(counter.assignNext()).toBe(7);
+    expect(counter.assignNext()).toBe(9);
   });
 });
