@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 import Fastify from 'fastify';
 
 import { registerActivityRoutes } from './api/activity-routes.js';
@@ -27,15 +29,20 @@ export type AppDeps = Omit<DispatchRouteDeps, 'tokens' | 'assetDecimals' | 'know
      * the store when it starts and after each change it makes.
      */
     contracts?: ContractRegistry;
+    /** Rejects while the database does not answer, for `/ready`. */
+    pingDatabase?: () => Promise<unknown>;
   };
 
-/** Throws, so the engine refuses to start, when OPERATOR_TOKEN is empty or equals AUTH_TOKEN. */
+const READY_TIMEOUT_MS = 2_000;
+
+/** Throws, so the engine refuses to start, when AUTH_TOKEN is missing or published, or OPERATOR_TOKEN is empty or the same. */
 export function buildApp({
   authToken,
   operatorToken,
   assets,
   readToken,
   contracts: given,
+  pingDatabase = () => Promise.resolve(),
   ...deps
 }: AppDeps) {
   const tokens = parseApiTokens(authToken, operatorToken);
@@ -44,6 +51,20 @@ export function buildApp({
   if (!given) app.addHook('onReady', () => contracts.refresh());
 
   app.get('/health', () => ({ status: 'ok' }));
+  app.get('/ready', async (request, reply) => {
+    try {
+      await Promise.race([
+        pingDatabase(),
+        delay(READY_TIMEOUT_MS, undefined, { ref: false }).then(() => {
+          throw new Error(`no answer within ${READY_TIMEOUT_MS} ms`);
+        }),
+      ]);
+      return { status: 'ready' };
+    } catch (cause) {
+      request.log.error({ err: cause }, 'not ready: the database does not answer');
+      return reply.code(503).send({ error: 'the database does not answer' });
+    }
+  });
   app.register(registerDispatchRoutes, {
     ...deps,
     tokens,

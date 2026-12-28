@@ -7,6 +7,9 @@ import type {
 } from '../../chain-handler/solana/multisig/multisig-account.js';
 import { SQUADS_PROGRAM_ID } from '../../chain-handler/solana/multisig/multisig-config.js';
 import type { SafeOnChainState } from '../../chain-handler/base/safe/safe-reads.js';
+import type { AllowanceLimit } from '../../domain/allowance.js';
+import type { DispatchError } from '../../domain/errors.js';
+import { err, ok, type Result } from '../../domain/result.js';
 import type { PolicyRead } from '../../signer/client.js';
 import type { CheckContext } from '../check.js';
 import { safeStartup, squadsStartup } from '../multisig-startup.js';
@@ -46,28 +49,37 @@ function squads({
   multisig = {},
   state,
   pins = pinned,
+  env = {},
+  allowance = ok([]),
 }: {
   multisig?: Partial<MultisigAccount>;
   state?: MultisigOnChainState | Error;
   pins?: PolicyRead;
+  env?: Record<string, string>;
+  allowance?: Result<AllowanceLimit[], DispatchError>;
 } = {}): CheckContext {
   const read: MultisigOnChainState | Error = state ?? {
     slot: 1,
     account: { owner: SQUADS_PROGRAM_ID.toBase58(), multisig: { ...goodMultisig, ...multisig } },
   };
   const readPins = () => Promise.resolve(pins);
-  return fakeContext(squadsEnv, {
-    signer: { readPins },
-    multisigStartup: ({ multisig: setup, accounts }) => {
-      if (setup?.kind !== 'squads' || !accounts) throw new Error('not a Squads Sender');
-      return squadsStartup({
-        config: setup.config,
-        senderAddress: accounts.address,
-        readMultisig: () => (read instanceof Error ? Promise.reject(read) : Promise.resolve(read)),
-        readSignerPins: readPins,
-      });
+  return fakeContext(
+    { ...squadsEnv, ...env },
+    {
+      signer: { readPins },
+      allowanceLimits: () => Promise.resolve(allowance),
+      multisigStartup: ({ multisig: setup, accounts }) => {
+        if (setup?.kind !== 'squads' || !accounts) throw new Error('not a Squads Sender');
+        return squadsStartup({
+          config: setup.config,
+          senderAddress: accounts.address,
+          readMultisig: () =>
+            read instanceof Error ? Promise.reject(read) : Promise.resolve(read),
+          readSignerPins: readPins,
+        });
+      },
     },
-  });
+  );
 }
 
 describe('Multisig checks on a Squads Sender', () => {
@@ -155,6 +167,62 @@ describe('Multisig checks on a Squads Sender', () => {
 
     expect((await result(context, 'signer.pinned:solana')).status).toBe('warn');
     expect((await result(context, 'signer.key:solana')).status).toBe('fail');
+  });
+
+  describe('with the allowance on (ADR-0069)', () => {
+    const on = { SOLANA_MULTISIG_ALLOWANCE: 'true' };
+    const limit: AllowanceLimit = {
+      id: 'limit',
+      token: 'SOL',
+      asset: 'SOL',
+      amount: '10',
+      remaining: '10',
+      resetsAt: null,
+      recipients: null,
+    };
+
+    it('pass once the Approvers have given the key a limit', async () => {
+      const context = squads({
+        env: on,
+        pins: { kind: 'pins', pins: { ...pinned.pins, allowSpendingLimit: true } },
+        allowance: ok([limit]),
+      });
+      expect((await result(context, 'signer.pinned:solana')).status).toBe('pass');
+      expect(await result(context, 'multisig.allowance:solana')).toEqual({
+        status: 'pass',
+        finding: `${fixture.member} may pay without a vote, within a limit in SOL`,
+      });
+    });
+
+    it('warn when there is no limit yet', async () => {
+      expect(await result(squads({ env: on }), 'multisig.allowance:solana')).toMatchObject({
+        status: 'warn',
+        finding: expect.stringContaining('every payment waits for approval') as string,
+      });
+    });
+
+    it('warn, naming the setting, when the RPC cannot look the limits up', async () => {
+      const context = squads({
+        env: on,
+        allowance: err({
+          code: 'RPC_UNAVAILABLE',
+          message: 'failed to look them up',
+          chainDetail: 'getProgramAccounts is not available on the Free tier',
+        }),
+      });
+      expect(await result(context, 'multisig.allowance:solana')).toMatchObject({
+        status: 'warn',
+        finding: expect.stringContaining('not available on the Free tier') as string,
+        fix: { setting: 'SOLANA_MULTISIG_SPENDING_LIMITS' },
+      });
+    });
+
+    it('fail when the Signer would refuse it, with the policy to set', async () => {
+      expect(await result(squads({ env: on }), 'signer.pinned:solana')).toMatchObject({
+        status: 'fail',
+        fix: { step: expect.stringContaining('policy.allowSpendingLimit') as string },
+      });
+    });
   });
 
   it('never repeat the RPC URL a failed read carried', async () => {

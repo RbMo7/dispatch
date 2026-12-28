@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest';
 import type { DispatchItem } from '../domain/call.js';
 import type { Chain } from '../domain/chain.js';
 import type { ChainProposalRef, CommittedAmounts, ExpectedTotals } from '../domain/proposal.js';
+import type { SenderAddress } from '../domain/sender.js';
 import type { Transaction } from '../domain/transaction.js';
 import type { DispatchStore, NewProposalInput } from './dispatch-store.js';
+import { replaceOne } from './test-support/replace-one.js';
 
 const PAST = new Date(0);
 
@@ -136,6 +138,54 @@ export function runProposalStoreConformanceSuite(makeStore: () => DispatchStore)
         await seedUnproposed(store, 'solana', 2);
         const later = new Date(Date.now() + 60_000);
         expect(await store.reclaimStaleDispatches(['solana'], later, 100)).toEqual([]);
+      });
+    });
+
+    describe('listAllowanceInFlight (ADR-0069)', () => {
+      const PAYER = { chain: 'solana', address: 'vault-a' as SenderAddress } as const;
+      const sent = async (store: DispatchStore, senderAddress: SenderAddress) => {
+        const n = counter++;
+        const dispatch = await store.createDispatch({
+          chain: 'solana',
+          idempotencyKey: `allowance-${n}-${Math.random()}`,
+          items: [solanaItem('1')],
+          retryPolicy: false,
+          senderAddress,
+        });
+        const [transaction] = await store.createTransactions([
+          {
+            dispatchId: dispatch.id,
+            callIndex: 0,
+            chain: 'solana',
+            signedBytes: `signed-${n}`,
+            hash: `allowance-hash-${n}-${Math.random()}`,
+          },
+        ]);
+        return transaction as Transaction;
+      };
+
+      it("lists one Sender's sent and unsettled payments, and drops one that settles", async () => {
+        const store = makeStore();
+        const mine = await sent(store, PAYER.address);
+        const settled = await sent(store, PAYER.address);
+        await sent(store, 'vault-b' as SenderAddress);
+        await store.markFailed(settled.id, { code: 'CHAIN_REJECTED', message: 'refused' });
+
+        expect((await store.listAllowanceInFlight(PAYER)).map((t) => t.id)).toEqual([mine.id]);
+      });
+
+      it('leaves out Calls that wait for approval', async () => {
+        const store = makeStore();
+        const { dispatch, calls } = await seedUnproposed(store, 'solana', 1);
+        await store.createProposal(proposalInput(dispatch.id, calls));
+        const stored = await store.getDispatch(dispatch.id);
+
+        expect(
+          await store.listAllowanceInFlight({
+            chain: 'solana',
+            address: stored?.senderAddress as SenderAddress,
+          }),
+        ).toEqual([]);
       });
     });
 
@@ -486,7 +536,7 @@ export function runProposalStoreConformanceSuite(makeStore: () => DispatchStore)
         const [first] = await store.markProposalExecuting(proposal.id, 'exec-bytes', 'exec-hash');
         if (!first) throw new Error('no Call');
 
-        const replacement = await store.createReplacementTransaction(first.id, {
+        const replacement = await replaceOne(store, first.id, {
           signedBytes: 'bumped-bytes',
           hash: 'bumped-hash',
         });
@@ -579,7 +629,7 @@ export function runProposalStoreConformanceSuite(makeStore: () => DispatchStore)
         );
         const [executing] = await store.markProposalExecuting(proposal.id, 'bytes', 'hash-1');
         if (!executing) throw new Error('no Call');
-        const replacement = await store.createReplacementTransaction(executing.id, {
+        const replacement = await replaceOne(store, executing.id, {
           signedBytes: 'bytes-2',
           hash: 'hash-2',
         });

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 
 import { encryptKey, writeKeyFile } from './backends/keystore.js';
+import { CLOCK_TOLERANCE_SECONDS } from './signed-list.js';
 import { buildSigner } from './startup.js';
 
 const signerDir = fileURLToPath(new URL('..', import.meta.url));
@@ -243,6 +244,127 @@ describe('buildSigner with the local backend', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
 
     await expect(buildSigner(env({}))).resolves.toBeDefined();
+    vi.restoreAllMocks();
+  });
+});
+
+describe('buildSigner with requireSignedPayments (ADR-0070)', () => {
+  const listKey = generateKeyPairSync('ed25519')
+    .publicKey.export({ format: 'der', type: 'spki' })
+    .toString('base64');
+  const policy = { requireSignedPayments: [listKey], maxFeePerTransaction: '1' };
+  const config = writeJson({
+    [EVM]: { curve: 'secp256k1', backend: 'keyfile', keyRef: 'dev-sender', policy },
+    [SOLANA]: { curve: 'ed25519', backend: 'keyfile', keyRef: 'dev-sender', policy },
+  });
+  const record = () =>
+    path.join(mkdtempSync(path.join(tmpdir(), 'signer-record-')), 'new-dir', 'record.sqlite');
+  const complete = (overrides: Record<string, string | undefined> = {}) =>
+    env({
+      SIGNER_CONFIG: config,
+      SIGNER_RECORD: record(),
+      SIGNER_BASE_RPC_URL: 'http://127.0.0.1:1',
+      SIGNER_SOLANA_RPC_URL: 'http://127.0.0.1:1',
+      ...overrides,
+    });
+
+  it('starts, and makes the record', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const file = record();
+    await expect(buildSigner(complete({ SIGNER_RECORD: file }))).resolves.toBeDefined();
+    expect(existsSync(file)).toBe(true);
+    vi.restoreAllMocks();
+  });
+
+  it.each(['SIGNER_RECORD', 'SIGNER_BASE_RPC_URL', 'SIGNER_SOLANA_RPC_URL'])(
+    'refuses to start without %s',
+    async (name) => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await expect(buildSigner(complete({ [name]: undefined }))).rejects.toThrow(
+        `${name} is required by policy.requireSignedPayments`,
+      );
+      vi.restoreAllMocks();
+    },
+  );
+});
+
+describe('buildSigner with allowSignedSellers (ADR-0071)', () => {
+  it('signs a purchase from a listed seller, and remembers it after a restart', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const company = generateKeyPairSync('ed25519');
+    const keys = [company.publicKey.export({ format: 'der', type: 'spki' }).toString('base64')];
+    const complete = env({
+      SIGNER_CONFIG: writeJson({
+        [EVM]: {
+          curve: 'secp256k1',
+          backend: 'keyfile',
+          keyRef: 'dev-sender',
+          policy: {
+            requireSignedPayments: keys,
+            allowSignedSellers: keys,
+            maxFeePerTransaction: '1',
+          },
+        },
+      }),
+      SIGNER_RECORD: path.join(mkdtempSync(path.join(tmpdir(), 'signer-record-')), 'record.sqlite'),
+      SIGNER_BASE_RPC_URL: 'http://127.0.0.1:1',
+    });
+    const network = 'eip155:84532';
+    const asset = '0x036cbd53842c5426634e7929541ec2318f3dcf7e';
+    const payTo = '0x00000000000000000000000000000000000a11ce';
+
+    const buy = async (id: string) => {
+      const server = await buildSigner(complete, () => {});
+      await new Promise<void>((resolve) => server.listen(0, resolve));
+      try {
+        const now = Math.floor(Date.now() / 1000);
+        // A new record takes no list that could be older than itself, by a clock that runs ahead.
+        const seller = { payTo, asset, maxPerPayment: '10', maxTotal: '10' };
+        const claims = {
+          jti: 'l',
+          iat: now + CLOCK_TOLERANCE_SECONDS,
+          exp: now + 60,
+          network,
+          sender: EVM,
+          sellers: [seller],
+        };
+        const body = [{ alg: 'EdDSA', typ: 'dispatch-sellers+jwt' }, claims]
+          .map((part) => Buffer.from(JSON.stringify(part)).toString('base64url'))
+          .join('.');
+        const sellerList = `${body}.${sign(null, Buffer.from(body), company.privateKey).toString('base64url')}`;
+        const purchase = {
+          id,
+          network,
+          asset,
+          payTo,
+          amount: '10',
+          validBefore: now + 60,
+          sellerList,
+        };
+        const { port } = server.address() as AddressInfo;
+        const response = await fetch(`http://127.0.0.1:${port}/sign`, {
+          method: 'POST',
+          headers: { authorization: 'Bearer test-token' },
+          body: JSON.stringify({
+            kind: 'purchase',
+            chain: 'base',
+            curve: 'secp256k1',
+            address: EVM,
+            purchase,
+          }),
+        });
+        return { status: response.status, body: await response.text() };
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    };
+
+    expect(await buy('p-1')).toMatchObject({ status: 200 });
+    expect(await buy('p-1')).toMatchObject({ status: 200 });
+    expect(await buy('p-2')).toMatchObject({
+      status: 403,
+      body: expect.stringContaining("exceeds the seller's maxTotal 10") as string,
+    });
     vi.restoreAllMocks();
   });
 });

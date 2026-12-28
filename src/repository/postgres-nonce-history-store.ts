@@ -24,8 +24,9 @@ export class PostgresNonceHistoryStore implements NonceHistoryStore {
     await this.db
       .insert(nonceHistory)
       .values(record)
-      .onConflictDoNothing({
+      .onConflictDoUpdate({
         target: [nonceHistory.chain, nonceHistory.senderAddress, nonceHistory.nonce],
+        set: { hash: record.hash },
       });
   }
 

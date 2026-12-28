@@ -123,7 +123,7 @@ describe('sender on POST /v1/dispatch (ADR-0060)', () => {
     });
   });
 
-  it('keeps the Idempotency-Key rules: a repeat returns the original, whatever Sender it names', async () => {
+  it('refuses a key reused to pay from another Sender', async () => {
     const { app, payment } = setup();
     const send = (senderName: string) =>
       app.inject({
@@ -134,11 +134,11 @@ describe('sender on POST /v1/dispatch (ADR-0060)', () => {
       });
 
     const first = await send('payouts');
-    const repeat = await send('refunds');
+    const other = await send('refunds');
 
-    expect(repeat.json<{ dispatchId: string }>().dispatchId).toBe(
-      first.json<{ dispatchId: string }>().dispatchId,
-    );
+    expect((await send('payouts')).json()).toEqual(first.json());
+    expect(other.statusCode).toBe(409);
+    expect(other.json()).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
   });
 });
 
@@ -200,6 +200,7 @@ describe('GET /v1/senders with named Senders (ADR-0060)', () => {
       getSignerKey: () => Promise.resolve(null),
       readThreshold: () => Promise.resolve({ ok: true, value: 1 }),
       listCommitted: () => Promise.resolve([]),
+      readAllowance: () => Promise.resolve(null),
       foreignActivity: () => Promise.resolve(null),
       now: () => new Date(0),
     };

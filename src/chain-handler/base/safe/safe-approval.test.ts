@@ -67,6 +67,7 @@ const config: BaseSafeConfig = {
   approvalDeadlineMs: 1,
   approvalRewatchWindowMs: 1,
   bundleLimit: 3,
+  allowance: false,
 };
 const big = { ...config, bundleLimit: 50 };
 

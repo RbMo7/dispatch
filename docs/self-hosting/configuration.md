@@ -11,10 +11,10 @@ Restart a process after you change one of its variables. Nothing is reloaded whi
 | Variable | Default | What it does | When to change it |
 | --- | --- | --- | --- |
 | `PORT` | `8420` | The API's HTTP port. The worker does not listen on a port. | When 8420 is taken |
-| `DATABASE_URL` | `postgres://dispatch:dispatch@localhost:5432/dispatch` | The Postgres both the API and the worker use. They must point at the same database. | Always, outside local development |
-| `AUTH_TOKEN` | `dev-secret` | The bearer token every `/v1` request must carry, and the console's sign-in token. There is one per engine, with no users or scopes. | Always. Use `openssl rand -hex 32`. |
+| `DATABASE_URL` | `postgres://dispatch:dispatch@localhost:5432/dispatch` | The Postgres both the API and the worker use. They must point at the same database. With Compose's Postgres the password in it is `POSTGRES_PASSWORD`. | Always, outside local development |
+| `AUTH_TOKEN` | none, required | API only. The bearer token every `/v1` request must carry, and the console's sign-in token. There is one per engine, with no users or scopes. The API refuses to start when it is unset or empty, or is the once-published `dev-secret`. | Always. Use `openssl rand -hex 32`. |
 | `OPERATOR_TOKEN` | unset | API only. A second bearer token that can do everything `AUTH_TOKEN` can, plus release held Dispatches, write Flag Rules and read the activity record. Unset, those routes answer `403`. The API refuses to start when it is set but empty, or equal to `AUTH_TOKEN`. | When you use Flag Rules. A different random value from `AUTH_TOKEN`. |
-| `ENABLED_CHAINS` | empty, no chains | Comma-separated chains to serve: `base`, `solana`, or `base,solana`. A chain that is not listed is refused with `CHAIN_NOT_ENABLED`, and none of its other settings are read. | To add or remove a chain. Never remove one with transactions in flight (issue #57). |
+| `ENABLED_CHAINS` | empty, no chains | Comma-separated chains to serve: `base`, `solana`, or `base,solana`. A chain that is not listed is refused with `CHAIN_NOT_ENABLED`, and none of its other settings are read. | To add or remove a chain. Work on a chain you remove waits until you enable it again, so let its transactions finish first. |
 | `SENDERS_FILE` | `senders.json` if it exists | A JSON file naming several Senders per chain, each with its own mode (`single`, `squads` or `safe`) and keys, and an optional default per chain. [The senders file](#the-senders-file) describes it. A path that does not exist is a startup error. With a senders file, the per-chain Sender variables below are ignored. Without one, they describe one Sender per chain, named `default`. | To pay from more than one Sender on a chain, such as a hot `payouts` Sender beside a multisig `treasury` |
 | `SIGNER_URL` | `http://localhost:8421` | Worker only. Where the worker reaches the Signer. The API never calls the Signer, so leave it unset in the API's environment. | Always, in a deployment: the Signer's address on your private network |
 | `SIGNER_AUTH_TOKEN` | unset | Worker only. The bearer token the worker sends to the Signer. Must equal the Signer's own. Unset, the worker starts, logs a warning, and every signing request gets `401`. Leave it unset in the API's environment. | Always on the worker, except for a Relay-only engine |
@@ -62,10 +62,10 @@ Each Sender takes the fields of its `mode`, and any other field is a startup err
 | `mode` | Chain | Required | Optional |
 | --- | --- | --- | --- |
 | `single`, or left out | both | `address`: the Sender, whose key the Signer holds | none |
-| `squads` | `solana` | `multisig`: the Squads multisig account, not its vault. `memberKey`: the engine's own key, which proposes and executes. | `approvalDeadlineMs`, `approvalRewatchWindowMs`, `approvers` |
-| `safe` | `base` | `safe`: the Safe. `executor`: the engine's own key, a registered delegate and never an owner. | `txServiceUrl`, `apiKey`, `approvalDeadlineMs`, `approvalRewatchWindowMs`, `bundleLimit`, `approvers` |
+| `squads` | `solana` | `multisig`: the Squads multisig account, not its vault. `memberKey`: the engine's own key, which proposes and executes. | `approvalDeadlineMs`, `approvalRewatchWindowMs`, `allowance`, `spendingLimits`, `approvers` |
+| `safe` | `base` | `safe`: the Safe. `executor`: the engine's own key, a registered delegate and never an owner. | `txServiceUrl`, `apiKey`, `approvalDeadlineMs`, `approvalRewatchWindowMs`, `bundleLimit`, `allowance`, `approvers` |
 
-The optional fields mean what the matching variables mean in [Solana Multisig Sender](#solana-multisig-sender) and [Base Safe Sender](#base-safe-sender), with the same defaults. The durations and `bundleLimit` are positive whole numbers, not strings. A Safe Sender without `apiKey` uses `BASE_SAFE_API_KEY`. A Squads Sender pays from its multisig's vault (index 0), and a Safe Sender from its Safe.
+The optional fields mean what the matching variables mean in [Solana Multisig Sender](#solana-multisig-sender) and [Base Safe Sender](#base-safe-sender), with the same defaults. The durations and `bundleLimit` are positive whole numbers, not strings. `allowance` is `true` or `false`, and `spendingLimits` is a list of addresses. A Safe Sender without `apiKey` uses `BASE_SAFE_API_KEY`. A Squads Sender pays from its multisig's vault (index 0), and a Safe Sender from its Safe.
 
 `approvers` names the people who vote, so the console and the `approval` block show "Priya, finance" instead of an address. It maps an Approver's address (a Squads member, or a Safe owner) to a label of 1 to 40 characters. It changes nothing about who may approve: that is the multisig's own member or owner list, read from the chain. An Approver with no label is shown by address.
 
@@ -110,6 +110,8 @@ Read only when `SOLANA_SENDER_MODE=multisig`. [Set up a multisig Sender](./multi
 | `SOLANA_MULTISIG_MEMBER_ADDRESS` | none | The engine's member key: proposes, executes and pays fees and Proposal rent. Must be ed25519, differ from the multisig, and be held by the Signer. Required in multisig mode, and an error in single mode. | In multisig mode |
 | `SOLANA_APPROVAL_DEADLINE_MS` | `259200000` (72 hours) | How long a Proposal waits for approval, from its creation, before its Calls are `abandoned` with `APPROVAL_TIMEOUT`. A whole number above zero. | Make it longer than your Approvers' voting time plus any time lock |
 | `SOLANA_APPROVAL_REWATCH_WINDOW_MS` | `2592000000` (30 days) | How long, from the timeout, the engine keeps reading a timed-out Proposal for a late execution or rejection | Rarely |
+| `SOLANA_MULTISIG_ALLOWANCE` | `false` | `true` pays a Dispatch without a vote when all of it fits the spending limits the Approvers gave the member key. The key's Signer policy must also set `allowSpendingLimit`, or the worker refuses to start. | After you read [Pay within an allowance](./multisig.md#pay-within-an-allowance) |
+| `SOLANA_MULTISIG_SPENDING_LIMITS` | empty | The spending limits to use, as comma-separated account addresses. Empty looks them up with `getProgramAccounts`. An error while the allowance is off. | When your RPC does not serve `getProgramAccounts` |
 
 ## Base
 
@@ -141,6 +143,7 @@ Read only when `BASE_SENDER_MODE=safe`. [Set up a multisig Sender](./multisig.md
 | `BASE_APPROVAL_DEADLINE_MS` | `259200000` (72 hours) | How long a Proposal waits, from its creation | Make it longer than your owners' voting time |
 | `BASE_APPROVAL_REWATCH_WINDOW_MS` | `2592000000` (30 days) | How long, from the timeout, the engine keeps reading a timed-out Proposal | Rarely |
 | `BASE_SAFE_BUNDLE_LIMIT` | `50` | The most payments in one Proposal (one MultiSend). A whole number from 1 to 300. The verifier's `--bundle-size` must equal it. | To trade fewer Proposals against larger ones |
+| `BASE_SAFE_ALLOWANCE` | `false` | `true` pays a Dispatch without a vote when all of it fits the spending limits the owners gave the executor. The key's Signer policy must also set `allowSpendingLimit`, or the worker refuses to start. | After you read [Pay within an allowance](./multisig.md#pay-within-an-allowance) |
 
 ## Signer
 
@@ -151,6 +154,9 @@ The Signer reads these from its own environment. [`signer/README.md`](../../sign
 | `SIGNER_AUTH_TOKEN` | none, required | The bearer token the worker must send. The Signer refuses to start without one. | Always. A fresh random value per environment. |
 | `SIGNER_CONFIG` | none, required | The path to the JSON file that maps each address to its `curve`, `backend`, `keyRef` and optional `policy` | Always |
 | `PORT` | `8421` | The Signer's HTTP port. It listens on every interface, in plain HTTP. | When 8421 is taken |
+| `SIGNER_RECORD` | none | The file where the Signer records every payment it signs from a signed list. Required only if a policy has `requireSignedPayments`. Compose sets it, on a volume of its own. | With [signed lists](./signer.md#pay-only-from-signed-lists) |
+| `SIGNER_BASE_RPC_URL` | none | The Signer's own view of Base. Required only if a Base key's policy has `requireSignedPayments`. | With signed lists on Base. Use another provider than the engine's. |
+| `SIGNER_SOLANA_RPC_URL` | none | The Signer's own view of Solana. Required only if a Solana key's policy has `requireSignedPayments`. | With signed lists on Solana. Use another provider than the engine's. |
 | `SIGNER_KEYFILE` | none | The `keyfile` backend's JSON file of raw keys. Development only. Required only if the config names `keyfile`. | Never in production |
 | `SIGNER_KEYSTORE_DIR` | none | The `local` backend's directory of encrypted key files. Required only if the config names `local`. Also read by `pnpm signer keys`. | With `local` |
 | `SIGNER_KEYSTORE_PASSPHRASE` | none | The `local` backend's passphrase. Set this or the next one, not both. | Prefer the file |

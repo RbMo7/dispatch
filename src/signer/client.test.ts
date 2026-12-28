@@ -79,6 +79,25 @@ describe('SignerClient', () => {
   });
 
   it.each([
+    ['not yet', 'SIGNER_NOT_YET'],
+    ['already sent', 'ALREADY_SENT'],
+  ])('maps a 409 "%s" to %s with the reason (ADR-0070)', async (error, code) => {
+    respondWith(new Response(JSON.stringify({ error, reason: '0xabc' }), { status: 409 }));
+
+    const result = await new SignerClient('http://signer.local', 'tok-1').requestSignature(request);
+
+    expect(!result.ok && result.error).toEqual({ code, message: 'signer: 0xabc' });
+  });
+
+  it.each([
+    [
+      'a 409 that is not the Signer’s own',
+      new Response(JSON.stringify({ error: 'conflict', reason: 'y' }), { status: 409 }),
+    ],
+    [
+      'a 409 naming something every object has',
+      new Response(JSON.stringify({ error: 'constructor', reason: 'y' }), { status: 409 }),
+    ],
     [
       'a 401 (wrong or missing token)',
       new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }),
@@ -253,6 +272,21 @@ describe('SignerClient.readPins (ADR-0055)', () => {
       'http://signer.local/keys/0xabc/policy',
       expect.objectContaining({ headers: { authorization: 'Bearer tok-1' } }),
     );
+  });
+
+  it('returns what the Signer says of a spending limit, and only true counts (ADR-0069)', async () => {
+    const read = async (body: object) => {
+      respondWith(new Response(JSON.stringify(body), { status: 200 }));
+      return new SignerClient('http://signer.local', 'tok').readPins('0xabc');
+    };
+    const allowed = { ...pins, allowSpendingLimit: true, allowedRecipients: ['0x111'] };
+
+    expect(await read(allowed)).toEqual({ kind: 'pins', pins: allowed });
+    expect(await read({ ...pins, allowSpendingLimit: 'true' })).toEqual({ kind: 'pins', pins });
+    // A list it cannot read must not look like no list, which means anyone.
+    expect(await read({ ...allowed, allowedRecipients: '0x111' })).toMatchObject({
+      kind: 'unreachable',
+    });
   });
 
   it('reads a key with no pins as pins with none set', async () => {

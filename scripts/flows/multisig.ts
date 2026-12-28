@@ -16,6 +16,7 @@ import {
 import { Connection, PublicKey, SystemProgram, TransactionInstruction } from '@solana/web3.js';
 import {
   type Address,
+  concat,
   createPublicClient,
   createWalletClient,
   encodeFunctionData,
@@ -38,9 +39,23 @@ import {
   SQUADS_PROGRAM_ID,
 } from '../../src/chain-handler/solana/multisig/multisig-config.js';
 import {
+  deriveProposalPda,
+  deriveTransactionPda,
+  proposalCreateInstruction,
+} from '../../src/chain-handler/solana/multisig/vault-transaction.js';
+import { EXEC_TRANSACTION_ABI } from '../../src/chain-handler/base/safe/execution-cost.js';
+import {
+  encodeMultiSendCall,
+  MULTI_SEND_CALL_ONLY,
+} from '../../src/chain-handler/base/safe/safe-approval.js';
+import { ALLOWANCE_MODULES } from '../../src/chain-handler/base/safe/safe-allowance.js';
+import { decodeMultisigAccount } from '../../src/chain-handler/solana/multisig/multisig-account.js';
+import {
+  castVote,
   sendAndConfirm,
   tokenBalance,
 } from '../../src/chain-handler/solana/test-support/squads-e2e-fixtures.js';
+import { safeTransactionHash } from '../../src/signer/safe-transaction.js';
 import {
   type Assets,
   BASE_CHAIN_ID,
@@ -58,7 +73,9 @@ import {
 import { baseSepolia } from './prepare.js';
 
 export const MULTISIGS_FILE = statePath('multisigs.json');
-export const SAFE_SERVICE = 'https://api.safe.global/tx-service/basesep';
+/** The hosted Safe Transaction Service, or `safe-service.ts` for a run against a fork the hosted one cannot see. */
+export const SAFE_SERVICE =
+  process.env.FLOWS_SAFE_SERVICE_URL ?? 'https://api.safe.global/tx-service/basesep';
 
 export type Multisigs = {
   squads: { multisig: string; vault: string; member: string; voters: string[] };
@@ -75,6 +92,16 @@ export const safeKeys = () => ({
   executor: baseRunKey('safe-executor'),
   owners: [1, 2, 3].map((i) => baseRunKey(`safe-owner${i}`)),
 });
+
+/**
+ * What rows 15 and 16 let the engine's own key spend without a vote, per day.
+ * Only payments to the `payouts` wallets qualify, so the payments rows 11 and
+ * 12 make to `refunds` always need approval.
+ */
+export const ALLOWANCE = {
+  solana: { SOL: 3_000_000n, FSPL: 2_000_000n },
+  base: { ETH: 3_000_000_000_000n, FLOW: 2_000_000n },
+};
 
 /** Approver labels for the senders file, so the console names them. */
 export const APPROVER_LABELS = ['Ana, finance', 'Ben, operations', 'Cy, audit'];
@@ -225,6 +252,118 @@ async function createSquads(assets: Assets): Promise<Multisigs['squads']> {
   };
 }
 
+const anchor = (name: string) =>
+  createHash('sha256').update(`global:${name}`).digest().subarray(0, 8);
+const PERIOD_DAY = 1;
+const ADD_SPENDING_LIMIT = 4; // the action's place in the program's ConfigAction enum
+
+/** Row 15's two spending limits: their addresses are known before they exist. */
+export function squadsSpendingLimits(assets: Assets, multisig: PublicKey) {
+  return [
+    { seed: 'sol', mint: PublicKey.default, amount: ALLOWANCE.solana.SOL },
+    { seed: 'fspl', mint: new PublicKey(assets.solana.splMint), amount: ALLOWANCE.solana.FSPL },
+  ].map(({ seed, mint, amount }) => {
+    const createKey = solanaRunKeypair(`squads-limit-${seed}`).publicKey;
+    const address = pda(
+      Buffer.from('multisig'),
+      multisig.toBuffer(),
+      Buffer.from('spending_limit'),
+      createKey.toBuffer(),
+    );
+    return { mint, amount, createKey, address };
+  });
+}
+
+/**
+ * Gives the engine's member key a daily spending limit in SOL and one in FSPL,
+ * once, the way a real multisig does: a config transaction, two votes, and an
+ * execution. The member key proposes it here because it is the only member
+ * that may. The script signs with that key itself; the Signer would refuse.
+ */
+async function allowSquadsSpending(assets: Assets, squads: Multisigs['squads']): Promise<void> {
+  const connection = new Connection(SOLANA_RPC_URL, 'confirmed');
+  const { member, voters } = squadsKeys();
+  const multisig = new PublicKey(squads.multisig);
+  const limits = squadsSpendingLimits(assets, multisig);
+  if (await connection.getAccountInfo(limits[0]!.address, 'confirmed')) return;
+
+  const u32 = (value: number) => {
+    const out = Buffer.alloc(4);
+    out.writeUInt32LE(value);
+    return out;
+  };
+  const u64 = (value: bigint) => {
+    const out = Buffer.alloc(8);
+    out.writeBigUInt64LE(value);
+    return out;
+  };
+  const account = await connection.getAccountInfo(multisig, 'confirmed');
+  if (!account) throw new Error(`no multisig at ${squads.multisig}`);
+  const index = decodeMultisigAccount(account.data).transactionIndex + 1n;
+  const transaction = deriveTransactionPda(multisig, index);
+  const create = new TransactionInstruction({
+    programId: SQUADS_PROGRAM_ID,
+    keys: [
+      { pubkey: multisig, isSigner: false, isWritable: true },
+      { pubkey: transaction, isSigner: false, isWritable: true },
+      { pubkey: member.publicKey, isSigner: true, isWritable: false },
+      { pubkey: member.publicKey, isSigner: true, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ],
+    data: Buffer.concat([
+      anchor('config_transaction_create'),
+      u32(limits.length),
+      ...limits.map((limit) =>
+        Buffer.concat([
+          Buffer.from([ADD_SPENDING_LIMIT]),
+          limit.createKey.toBuffer(),
+          Buffer.from([0]), // vault index
+          limit.mint.toBuffer(),
+          u64(limit.amount),
+          Buffer.from([PERIOD_DAY]),
+          u32(1),
+          member.publicKey.toBuffer(),
+          u32(1),
+          solanaPayoutsKeypair().publicKey.toBuffer(), // the only recipient
+        ]),
+      ),
+      Buffer.from([0]), // memo: None
+    ]),
+  });
+  await sendAndConfirm(
+    connection,
+    [
+      create,
+      proposalCreateInstruction({ multisig, transactionIndex: index, member: member.publicKey }),
+    ],
+    member,
+  );
+  const fixture = {
+    multisig,
+    vault: new PublicKey(squads.vault),
+    member,
+    voters,
+    human: member,
+  };
+  for (const voter of voters.slice(0, 2))
+    await castVote(connection, fixture, voter, index, 'approve');
+  const execute = new TransactionInstruction({
+    programId: SQUADS_PROGRAM_ID,
+    keys: [
+      { pubkey: multisig, isSigner: false, isWritable: true },
+      { pubkey: member.publicKey, isSigner: true, isWritable: false },
+      { pubkey: deriveProposalPda(multisig, index), isSigner: false, isWritable: true },
+      { pubkey: transaction, isSigner: false, isWritable: false },
+      { pubkey: member.publicKey, isSigner: true, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+      ...limits.map((limit) => ({ pubkey: limit.address, isSigner: false, isWritable: true })),
+    ],
+    data: anchor('config_transaction_execute'),
+  });
+  await sendAndConfirm(connection, [execute], member);
+  console.log(`spending limits ${limits.map((l) => l.address.toBase58()).join(' and ')} approved`);
+}
+
 // ---- Safe 1.4.1 --------------------------------------------------------------------------------
 
 /** The canonical Safe 1.4.1 deployments, the same address on every chain. */
@@ -362,17 +501,107 @@ async function createSafe(assets: Assets): Promise<Multisigs['safe']> {
   return { safe, executor: executorAddress, owners: ownerAddresses };
 }
 
+const ALLOWANCE_SETUP_ABI = parseAbi([
+  'function isModuleEnabled(address module) view returns (bool)',
+  'function nonce() view returns (uint256)',
+  'function enableModule(address module)',
+  'function addDelegate(address delegate)',
+  'function setAllowance(address delegate, address token, uint96 allowanceAmount, uint16 resetTimeMin, uint32 resetBaseMin)',
+]);
+
+/**
+ * Enables Safe's AllowanceModule and gives the engine's executor a daily
+ * allowance in ETH and one in FLOW, once: one Safe transaction, signed by two
+ * owners and executed from the funding wallet.
+ */
+async function allowSafeSpending(
+  assets: Assets,
+  { safe, executor }: Multisigs['safe'],
+): Promise<void> {
+  const client = createPublicClient({ chain: baseSepolia, transport: http(BASE_RPC_URL) });
+  const allowanceModule = ALLOWANCE_MODULES[0]!;
+  const onSafe = { address: safe, abi: ALLOWANCE_SETUP_ABI } as const;
+  if (
+    await client.readContract({
+      ...onSafe,
+      functionName: 'isModuleEnabled',
+      args: [allowanceModule],
+    })
+  )
+    return;
+
+  const encode = (
+    call:
+      | { functionName: 'enableModule' | 'addDelegate'; args: [Address] }
+      | { functionName: 'setAllowance'; args: [Address, Address, bigint, number, number] },
+  ) => encodeFunctionData({ abi: ALLOWANCE_SETUP_ABI, ...call });
+  const daily = (token: Address, amount: bigint) =>
+    encode({ functionName: 'setAllowance', args: [executor, token, amount, 24 * 60, 0] });
+  const data = encodeMultiSendCall([
+    {
+      to: safe,
+      value: 0n,
+      data: encode({ functionName: 'enableModule', args: [allowanceModule] }),
+    },
+    ...[
+      encode({ functionName: 'addDelegate', args: [executor] }),
+      daily(zeroAddress, ALLOWANCE.base.ETH),
+      daily(assets.base.token, ALLOWANCE.base.FLOW),
+    ].map((call) => ({ to: allowanceModule, value: 0n, data: call })),
+  ]);
+  const to = MULTI_SEND_CALL_ONLY['1.4.1']!;
+  const nonce = await client.readContract({ ...onSafe, functionName: 'nonce' });
+  const hash = safeTransactionHash({
+    safe,
+    chainId: BASE_CHAIN_ID,
+    to,
+    value: '0',
+    data,
+    operation: 1,
+    safeTxGas: '0',
+    baseGas: '0',
+    gasPrice: '0',
+    gasToken: zeroAddress,
+    refundReceiver: zeroAddress,
+    nonce: nonce.toString(),
+  });
+  // The Safe wants its owners' signatures in ascending address order.
+  const signers = safeKeys()
+    .owners.map((key) => privateKeyToAccount(key))
+    .sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1))
+    .slice(0, 2);
+  const signatures = concat(await Promise.all(signers.map((owner) => owner.sign({ hash }))));
+  const wallet = createWalletClient({
+    account: privateKeyToAccount(basePayoutsKey()),
+    chain: baseSepolia,
+    transport: http(BASE_RPC_URL),
+  });
+  const sent = await wallet.writeContract({
+    address: safe,
+    abi: EXEC_TRANSACTION_ABI,
+    functionName: 'execTransaction',
+    args: [to, 0n, data, 1, 0n, 0n, 0n, zeroAddress, zeroAddress, signatures],
+  });
+  const receipt = await client.waitForTransactionReceipt({ hash: sent });
+  if (receipt.status !== 'success') throw new Error(`allowance setup ${sent} reverted`);
+  console.log(`allowance of ${executor} on ${safe} set (${sent})`);
+}
+
 /** Creates both multisigs once; a rerun reuses them and only tops their wallets up again (Squads). */
 export async function prepareMultisigs(assets: Assets): Promise<Multisigs> {
   if (existsSync(MULTISIGS_FILE)) {
     const cached = readJson<Multisigs>(MULTISIGS_FILE);
     await createSquads(assets);
+    await allowSquadsSpending(assets, cached.squads);
+    await allowSafeSpending(assets, cached.safe);
     return cached;
   }
   const squads = await createSquads(assets);
   const safe = await createSafe(assets);
   const multisigs = { squads, safe };
   writeJson(MULTISIGS_FILE, multisigs);
+  await allowSquadsSpending(assets, squads);
+  await allowSafeSpending(assets, safe);
   return multisigs;
 }
 

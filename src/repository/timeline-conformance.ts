@@ -6,6 +6,7 @@ import { buildTimeline, type TimelineEntry } from '../api/timeline.js';
 import type { DispatchItem } from '../domain/call.js';
 import { CHAINS } from '../domain/chain.js';
 import type { DispatchStore } from './dispatch-store.js';
+import { replaceOne } from './test-support/replace-one.js';
 
 const baseItem: DispatchItem<'base'> = {
   call: { to: '0xabc', data: '0x', value: '0' },
@@ -68,7 +69,7 @@ export function runTimelineConformanceSuite(makeStore: () => DispatchStore): voi
         message: 'already known',
       });
       await tick();
-      const bump = await store.createReplacementTransaction(original.id, {
+      const bump = await replaceOne(store, original.id, {
         signedBytes: 'b2',
         hash: 'h2',
       });
@@ -121,9 +122,7 @@ export function runTimelineConformanceSuite(makeStore: () => DispatchStore): voi
       await tick();
       const resubmitted = [];
       for (const row of bundle) {
-        resubmitted.push(
-          await store.createReplacementTransaction(row.id, { signedBytes: 's2', hash: 'sig2' }),
-        );
+        resubmitted.push(await replaceOne(store, row.id, { signedBytes: 's2', hash: 'sig2' }));
         await store.markDropped(row.id);
       }
       await tick();
@@ -156,7 +155,7 @@ export function runTimelineConformanceSuite(makeStore: () => DispatchStore): voi
         { dispatchId: dispatch.id, callIndex: 0, chain: 'base', signedBytes: 'b1', hash: 'h1' },
       ]);
       await tick();
-      const resent = await store.createReplacementTransaction(original!.id, {
+      const resent = await replaceOne(store, original!.id, {
         signedBytes: 'b2',
         hash: 'h2',
       });

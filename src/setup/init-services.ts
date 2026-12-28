@@ -36,6 +36,8 @@ export type StartOptions = {
   ownDatabase: boolean;
   /** For a `local` key: handed to Compose's signer service through the environment, never a file. */
   passphrase?: string;
+  /** What init wrote to .env. This process loaded the old file at startup, and its variables win over .env in Compose and in the migration. */
+  settings?: Readonly<Record<string, string>>;
   timeoutMs?: number;
   pollMs?: number;
 };
@@ -73,6 +75,7 @@ export async function startServices(
 ): Promise<boolean> {
   const env: Env = {
     ...process.env,
+    ...options.settings,
     ...(options.passphrase ? { SIGNER_KEYSTORE_PASSPHRASE: options.passphrase } : {}),
   };
   const [upFirst, migrate, upSecond] = composeCommands(options);
@@ -130,6 +133,33 @@ async function waitForService(
 
 function lastLines(text: string): string[] {
   return text.trimEnd().split('\n').slice(-LOG_LINES);
+}
+
+/**
+ * Whether Compose's Postgres already has a volume. Postgres takes its password
+ * only when it creates one, so from then on a new POSTGRES_PASSWORD locks the
+ * engine out. Undefined when Docker cannot say.
+ */
+export async function composeDatabaseExists(
+  run: Runner,
+  root: string,
+): Promise<boolean | undefined> {
+  const config = await run('docker', ['compose', 'config', '--format', 'json'], { cwd: root });
+  if (config.code !== 0) return undefined;
+  let name: string | undefined;
+  try {
+    const { volumes } = JSON.parse(config.stdout) as {
+      volumes?: Record<string, { name?: string }>;
+    };
+    name = volumes?.['postgres-data']?.name;
+  } catch {
+    return undefined;
+  }
+  if (name === undefined) return undefined;
+  const volumes = await run('docker', ['volume', 'ls', '--quiet', '--filter', `name=${name}`], {
+    cwd: root,
+  });
+  return volumes.code === 0 ? volumes.stdout.split(/\r?\n/).includes(name) : undefined;
 }
 
 /** Compose prints one JSON object per line, or (before v2.21) one JSON array. */

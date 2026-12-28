@@ -102,6 +102,7 @@ async function setup() {
     approvalDeadlineMs: 72 * 3_600_000,
     approvalRewatchWindowMs: 30 * 24 * 3_600_000,
     bundleLimit: 50,
+    allowance: false,
   };
   const approval = new SafeApproval({
     config,

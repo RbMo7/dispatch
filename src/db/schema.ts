@@ -48,6 +48,8 @@ export const dispatches = pgTable(
     retryPolicy: boolean('retry_policy').notNull().default(false),
     /** #11 (ADR-0038): the Bulk Call opt-in, null for the default mode. */
     bulkCall: jsonb('bulk_call').$type<BulkCall | null>(),
+    /** ADR-0070: the signed payment list it was submitted with, as submitted. */
+    signedPayments: text('signed_payments'),
     /** #20 (ADR-0041): when a worker last claimed this row — a claim still `broadcasting` long after is reclaimed. */
     claimedAt: timestamp('claimed_at', { withTimezone: true }),
     /** #169: when a worker first claimed this row; `claimed_at` is re-stamped as a heartbeat. */

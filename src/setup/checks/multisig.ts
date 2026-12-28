@@ -75,6 +75,12 @@ const STARTUP_CHECKS: Record<string, Entry> = {
       step: `In the Signer's config, set policy.allowedMultisig to ${multisigAddress(m)} for ${engineKey(m)}, then restart the Signer (docs/self-hosting/signer.md)`,
     }),
   },
+  'signer allows the allowance': {
+    home: 'pinned',
+    fix: (m) => ({
+      step: `In the Signer's config, set policy.allowSpendingLimit to true for ${engineKey(m)}, then restart the Signer (docs/self-hosting/signer.md), or turn the allowance off`,
+    }),
+  },
   'service reachable': {
     home: 'account',
     fix: () => ({
@@ -138,13 +144,17 @@ export function multisigFailures(
 const FILE_FIELDS: Record<string, string> = {
   SOLANA_SENDER_ADDRESS: 'address',
   SOLANA_MULTISIG_ADDRESS: 'multisig',
+  SOLANA_MULTISIG_SPENDING_LIMITS: 'spendingLimits',
   BASE_SAFE_ADDRESS: 'safe',
   BASE_SAFE_TX_SERVICE_URL: 'txServiceUrl',
 };
 
 /** The fix for a startup check's failure, naming the senders file's field when the Sender comes from one. */
 export function multisigFix(check: string, sender: SenderSetup, context: CheckContext): Fix {
-  const fix = entryFor(check).fix(sender.multisig!, context.config);
+  return inSendersFile(entryFor(check).fix(sender.multisig!, context.config), sender, context);
+}
+
+function inSendersFile(fix: Fix, sender: SenderSetup, context: CheckContext): Fix {
   const field = 'setting' in fix ? FILE_FIELDS[fix.setting] : undefined;
   if (sender.name === null || field === undefined) return fix;
   return {
@@ -213,6 +223,53 @@ export const multisigMember: Check = {
       multisig.kind === 'squads'
         ? `${engineKey(multisig)} is a member with Initiate and Execute only`
         : `${engineKey(multisig)} is a registered delegate and not an owner`,
+    );
+  },
+};
+
+/**
+ * ADR-0069: an allowance that cannot be read or has no limits pays nothing,
+ * and every Dispatch quietly waits for approval instead. Never a failure:
+ * that is how the Sender works without one.
+ */
+export const multisigAllowance: Check = {
+  id: 'multisig.allowance',
+  area: 'multisig',
+  title: 'Allowance has a limit',
+  runsIn: ['cli', 'worker'],
+  scope: 'sender',
+  appliesTo: (setup) => setup.multisig?.config.allowance === true,
+  run: async (context, setup) => {
+    const multisig = setup.multisig!;
+    const limits = await context.allowanceLimits(setup);
+    if (!limits.ok) {
+      const { message, chainDetail } = limits.error;
+      const detail = typeof chainDetail === 'string' ? ` (${chainDetail})` : '';
+      return warn(
+        redactUrls(`every payment waits for approval: ${message}${detail}`),
+        multisig.kind === 'squads' && multisig.config.spendingLimits.length === 0
+          ? inSendersFile(
+              {
+                setting: 'SOLANA_MULTISIG_SPENDING_LIMITS',
+                value:
+                  "the spending limits' addresses, or use an RPC that serves getProgramAccounts",
+              },
+              setup,
+              context,
+            )
+          : { step: `Check that the ${setup.chain} RPC answers, then run this again` },
+      );
+    }
+    if (limits.value.length === 0) {
+      return warn(
+        `every payment waits for approval: ${multisigAddress(multisig)} has given ${engineKey(multisig)} no spending limit`,
+        {
+          step: `Have the Approvers give ${engineKey(multisig)} a spending limit (docs/self-hosting/multisig.md), or turn the allowance off`,
+        },
+      );
+    }
+    return pass(
+      `${engineKey(multisig)} may pay without a vote, within a limit in ${limits.value.map(({ asset }) => asset).join(', ')}`,
     );
   },
 };

@@ -1,14 +1,23 @@
-import bs58 from 'bs58';
-import { isAddress, parseTransaction, toHex } from 'viem';
+import type { KeyObject } from 'node:crypto';
 
+import bs58 from 'bs58';
+import { isAddress, parseTransaction, toHex, type Hex } from 'viem';
+
+import {
+  ALLOWANCE_MODULES,
+  decodeAllowanceTransfer,
+  EXECUTE_ALLOWANCE_TRANSFER,
+} from './allowance.js';
 import type { Curve } from './backends/key-backend.js';
 import { decodeTransaction, type TransactionEffects } from './effects.js';
+import { maxNetworkFee } from './fee.js';
 import {
   decodeExecTransaction,
   EXEC_TRANSACTION_SELECTOR,
   type SafeCall,
   type SafeTransaction,
 } from './safe-transaction.js';
+import { parseListKey } from './signed-list.js';
 import { checkMultisigMessage } from './squads.js';
 
 /**
@@ -27,6 +36,28 @@ export type Policy = {
   allowedMultiSend?: ReadonlySet<string>;
   /** Solana: the one Squads multisig this key may propose, execute and close for (ADR-0049); every other transaction is refused. */
   allowedMultisig?: string;
+  /**
+   * ADR-0069, with `allowedSafe` or `allowedMultisig`: this key may also pay
+   * from the spending limit the Approvers gave it. Off unless it is `true`:
+   * nobody votes on such a payment.
+   */
+  allowSpendingLimit?: true;
+  /** With `allowSpendingLimit`: the only recipients such a payment may name. The amount rules count these payments too. */
+  allowedRecipients?: ReadonlySet<string>;
+  /** The most one transaction may cost this key in network fees, in wei or lamports. */
+  maxFeePerTransaction?: bigint;
+  /**
+   * ADR-0070: this key pays only what is on a payment list signed by one of
+   * these keys, by the text the config names each with. A key pinned to a
+   * multisig still proposes without one: its Approvers decide on those.
+   */
+  requireSignedPayments?: ReadonlyMap<string, KeyObject>;
+  /**
+   * EVM, ADR-0071: this key may also sign x402 purchases, from the sellers on
+   * a list signed by one of these keys and within its caps. Without it the key
+   * signs no purchase at all.
+   */
+  allowSignedSellers?: ReadonlyMap<string, KeyObject>;
 };
 
 /** MultiSendCallOnly per Safe version (spike #79): 1.4.1, then 1.3.0 eip155 and canonical. */
@@ -48,6 +79,11 @@ const POLICY_KEYS = [
   'allowedSafe',
   'allowedMultiSend',
   'allowedMultisig',
+  'allowSpendingLimit',
+  'allowedRecipients',
+  'maxFeePerTransaction',
+  'requireSignedPayments',
+  'allowSignedSellers',
 ];
 
 /** EVM addresses lowercase, as the decoder reports them; a Solana address must be 32 bytes of base58. */
@@ -70,6 +106,29 @@ function parseAmount(value: unknown): bigint | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Parses a rule that names whose signed lists count, adding to `problems` what is wrong with it. */
+function parseListKeys(
+  rule: string,
+  value: unknown,
+  problems: string[],
+): ReadonlyMap<string, KeyObject> {
+  const keys = new Map<string, KeyObject>();
+  if (!Array.isArray(value) || value.length === 0) {
+    problems.push(`policy.${rule} must be a non-empty array of public keys`);
+    return keys;
+  }
+  for (const text of value as unknown[]) {
+    const key = parseListKey(text);
+    if (key) keys.set(text as string, key);
+    else {
+      problems.push(
+        `policy.${rule} has a bad key ${JSON.stringify(text)}: it must be the base64 of an Ed25519 public key, as openssl prints it between the BEGIN and END lines`,
+      );
+    }
+  }
+  return keys;
 }
 
 /**
@@ -95,6 +154,11 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     allowedSafe,
     allowedMultiSend,
     allowedMultisig,
+    allowSpendingLimit,
+    allowedRecipients,
+    maxFeePerTransaction,
+    requireSignedPayments,
+    allowSignedSellers,
   } = raw;
 
   if (chainIds !== undefined) {
@@ -205,12 +269,86 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
     }
   }
 
+  if (allowSpendingLimit !== undefined) {
+    if (typeof allowSpendingLimit !== 'boolean') {
+      problems.push(
+        `policy.allowSpendingLimit must be true or false, got ${JSON.stringify(allowSpendingLimit)}`,
+      );
+    } else if (allowSpendingLimit) {
+      if (allowedSafe === undefined && allowedMultisig === undefined) {
+        problems.push(
+          'policy.allowSpendingLimit applies only with policy.allowedSafe or policy.allowedMultisig',
+        );
+      }
+      policy.allowSpendingLimit = true;
+    }
+  }
+
+  if (allowedRecipients !== undefined) {
+    if (allowSpendingLimit !== true) {
+      problems.push('policy.allowedRecipients applies only with policy.allowSpendingLimit');
+    } else if (!Array.isArray(allowedRecipients) || allowedRecipients.length === 0) {
+      problems.push('policy.allowedRecipients must be a non-empty array of addresses');
+    } else {
+      const normalized = allowedRecipients.map((value) => normalizeAddress(curve, value));
+      allowedRecipients.forEach((value, index) => {
+        if (normalized[index] === undefined) {
+          problems.push(`policy.allowedRecipients has a bad address ${JSON.stringify(value)}`);
+        }
+      });
+      policy.allowedRecipients = new Set(normalized.filter((v) => v !== undefined));
+    }
+  }
+
+  if (maxFeePerTransaction !== undefined) {
+    const fee = parseAmount(maxFeePerTransaction);
+    if (fee === undefined) {
+      problems.push(
+        `policy.maxFeePerTransaction must be a decimal string of base units, got ${JSON.stringify(maxFeePerTransaction)}`,
+      );
+    } else {
+      policy.maxFeePerTransaction = fee;
+    }
+  }
+
+  if (requireSignedPayments !== undefined) {
+    policy.requireSignedPayments = parseListKeys(
+      'requireSignedPayments',
+      requireSignedPayments,
+      problems,
+    );
+    // Without a cap, an engine that can pay no stranger could still burn the balance on fees.
+    if (maxFeePerTransaction === undefined) {
+      problems.push('policy.requireSignedPayments requires policy.maxFeePerTransaction');
+    }
+  }
+
+  if (allowSignedSellers !== undefined) {
+    if (curve !== 'secp256k1') {
+      problems.push('policy.allowSignedSellers applies only to secp256k1 (EVM) addresses');
+    }
+    // Otherwise an engine that can buy from no stranger could still send one an ordinary transfer.
+    if (requireSignedPayments === undefined) {
+      problems.push('policy.allowSignedSellers requires policy.requireSignedPayments');
+    }
+    // The money is in the Safe, and an authorization spends this key's own balance.
+    if (allowedSafe !== undefined) {
+      problems.push('policy.allowSignedSellers cannot be combined with policy.allowedSafe');
+    }
+    policy.allowSignedSellers = parseListKeys('allowSignedSellers', allowSignedSellers, problems);
+  }
+
   return problems.length > 0 ? problems : policy;
 }
 
 /** Checks decoded effects against a policy. Pure: the reason is the whole story. */
 export function checkPolicy(policy: Policy, effects: TransactionEffects): PolicyDecision {
   const refuse = (reason: string): PolicyDecision => ({ ok: false, reason });
+
+  const [handover] = effects.handovers;
+  if (handover !== undefined) {
+    return refuse(`${handover} gives an account away or locks it, and no payment needs it`);
+  }
 
   if (policy.chainIds) {
     if (effects.chainId === undefined) return refuse('the transaction names no chain id');
@@ -227,17 +365,36 @@ export function checkPolicy(policy: Policy, effects: TransactionEffects): Policy
       return refuse(`destination ${outside} is not in allowedDestinations`);
   }
 
-  if (
-    policy.maxNativePerTransaction !== undefined &&
-    effects.native > policy.maxNativePerTransaction
-  ) {
-    return refuse(
-      `native ${effects.native} exceeds maxNativePerTransaction ${policy.maxNativePerTransaction}`,
+  const maxNative = policy.maxNativePerTransaction;
+  const caps = policy.maxTokenPerTransaction;
+  const capsTokens = caps !== undefined && caps.size > 0;
+
+  // A Solana program can spend anything the key owns, so a cap holds only for the ones named on
+  // purpose. `allowedMultisig` has already refused every program but the ones it needs.
+  if ((maxNative !== undefined || capsTokens) && !policy.allowedMultisig) {
+    const unread = effects.unreadPrograms.find(
+      (program) => !policy.allowedDestinations?.has(program),
     );
+    if (unread !== undefined) {
+      return refuse(
+        `program ${unread} could move funds a cap can't count; list it in allowedDestinations to allow it`,
+      );
+    }
   }
 
-  const caps = policy.maxTokenPerTransaction;
-  if (caps && caps.size > 0) {
+  if (maxNative !== undefined) {
+    if (effects.native > maxNative) {
+      return refuse(`native ${effects.native} exceeds maxNativePerTransaction ${maxNative}`);
+    }
+    const [uncounted] = effects.uncountedNativeMoves;
+    if (uncounted !== undefined) {
+      return refuse(
+        `${uncounted} moves lamports that can't be counted against maxNativePerTransaction`,
+      );
+    }
+  }
+
+  if (capsTokens) {
     const bypass = effects.uncountedTokenMoves.find(
       (move) => move.token === undefined || caps.has(move.token),
     );
@@ -262,20 +419,35 @@ export function evaluatePolicy(
   policy: Policy,
   curve: Curve,
   unsigned: Uint8Array,
-  /** The address being signed for; `allowedMultisig` needs it to check the fee payer. */
+  /** The address being signed for: `allowedMultisig` checks the fee payer against it, and a spending limit whose it is. */
   signer?: string,
 ): PolicyDecision {
   if (policy.allowedMultisig !== undefined) {
-    const decision = checkMultisigMessage(policy.allowedMultisig, signer, unsigned);
+    const { allowedMultisig, allowSpendingLimit, allowedRecipients } = policy;
+    const decision = checkMultisigMessage(
+      { allowedMultisig, allowSpendingLimit, allowedRecipients },
+      signer,
+      unsigned,
+    );
     if (!decision.ok) return decision;
   }
   if (policy.allowedSafe !== undefined) {
-    const decision = checkSafeExecution(policy, unsigned);
+    const decision = checkSafeExecution(policy, unsigned, signer);
     if (!decision.ok) return decision;
   }
   const effects = decodeTransaction(curve, unsigned);
   if ('undecodable' in effects) {
     return { ok: false, reason: `undecodable transaction: ${effects.undecodable}` };
+  }
+  if (policy.maxFeePerTransaction !== undefined) {
+    const fee = maxNetworkFee(curve, unsigned);
+    if (fee === undefined) return { ok: false, reason: 'the transaction does not say its fee' };
+    if (fee > policy.maxFeePerTransaction) {
+      return {
+        ok: false,
+        reason: `a network fee of up to ${fee} exceeds maxFeePerTransaction ${policy.maxFeePerTransaction}`,
+      };
+    }
   }
   return checkPolicy(policy, effects);
 }
@@ -305,8 +477,48 @@ function checkSafeCall(policy: Policy, call: SafeCall): PolicyDecision {
   return { ok: true };
 }
 
-/** An EIP-1559 `execTransaction` to the pinned Safe, on an allowed chain, with checked fields. Never reads the nested payments (ADR-0049). */
-function checkSafeExecution(policy: Policy, unsigned: Uint8Array): PolicyDecision {
+/** ADR-0069: this key's own allowance on the pinned Safe, with no payment to whoever sends it. */
+function checkAllowanceTransfer(
+  policy: Policy,
+  signer: string | undefined,
+  value: bigint,
+  data: Hex,
+): PolicyDecision {
+  const refuse = (reason: string): PolicyDecision => ({ ok: false, reason });
+  if (data.slice(0, 10).toLowerCase() !== EXECUTE_ALLOWANCE_TRANSFER) {
+    return refuse(
+      `call ${data === '0x' ? '(none)' : data.slice(0, 10)} is not executeAllowanceTransfer`,
+    );
+  }
+  const transfer = decodeAllowanceTransfer(data);
+  if (typeof transfer === 'string') return refuse(`undecodable transaction: ${transfer}`);
+  if (transfer.safe !== policy.allowedSafe) {
+    return refuse(`the allowance is of the Safe ${transfer.safe}, not the allowedSafe`);
+  }
+  if (signer === undefined || transfer.delegate !== signer.toLowerCase()) {
+    return refuse(`the allowance is of ${transfer.delegate}, not of this key`);
+  }
+  // With an empty signature the module itself requires the delegate to be the sender.
+  if (transfer.signature !== '0x') return refuse('the allowance transfer carries a signature');
+  if (transfer.payment !== 0n) return refuse("the allowance transfer's payment is not zero");
+  if (value !== 0n) return refuse('the allowance transfer sends ETH from this key');
+  if (policy.allowedRecipients && !policy.allowedRecipients.has(transfer.recipient)) {
+    return refuse(`recipient ${transfer.recipient} is not in allowedRecipients`);
+  }
+  return { ok: true };
+}
+
+/**
+ * An EIP-1559 `execTransaction` to the pinned Safe, on an allowed chain, with
+ * checked fields. Never reads the nested payments (ADR-0049). With
+ * `allowSpendingLimit`, a payment from this key's allowance is the one other
+ * thing it may be (ADR-0069).
+ */
+function checkSafeExecution(
+  policy: Policy,
+  unsigned: Uint8Array,
+  signer: string | undefined,
+): PolicyDecision {
   const refuse = (reason: string): PolicyDecision => ({ ok: false, reason });
   let tx: ReturnType<typeof parseTransaction>;
   try {
@@ -323,6 +535,9 @@ function checkSafeExecution(policy: Policy, unsigned: Uint8Array): PolicyDecisio
   }
   if (tx.chainId === undefined || !policy.chainIds?.has(tx.chainId)) {
     return refuse(`chain id ${String(tx.chainId)} is not in chainIds`);
+  }
+  if (policy.allowSpendingLimit && tx.to && ALLOWANCE_MODULES.has(tx.to.toLowerCase())) {
+    return checkAllowanceTransfer(policy, signer, tx.value ?? 0n, tx.data ?? '0x');
   }
   if (tx.to?.toLowerCase() !== policy.allowedSafe) {
     return refuse(`destination ${String(tx.to?.toLowerCase())} is not the allowedSafe`);

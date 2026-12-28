@@ -10,6 +10,7 @@ The API and the worker read the same settings and load the same chains, so both 
 
 | Message | Cause | Fix |
 | --- | --- | --- |
+| `AUTH_TOKEN is not set …` or `AUTH_TOKEN is "dev-secret" …` | The API only. It accepts no missing token and none that was published in an example | Set `AUTH_TOKEN` to the output of `openssl rand -hex 32` |
 | `ENABLED_CHAINS names an unknown chain: "ethereum" …` | A typo, or a chain that is not built | Use `base`, `solana`, or both, comma-separated |
 | `not a well-formed EVM address:` with nothing after it | `base` is enabled but `BASE_SENDER_ADDRESS` is empty | Set the Sender address, or `BASE_SAFE_EXECUTOR_ADDRESS` in Safe mode |
 | `BaseChainHandler configured for chain ID 8453 but https://sepolia.base.org answered eth_chainId 84532 …` | `BASE_CHAIN_ID` and `BASE_RPC_URL` point at different networks | Set `BASE_CHAIN_ID=84532` for Sepolia or `8453` for mainnet, matching the RPC |
@@ -34,15 +35,20 @@ It prints `signer refused to start:` and the problem, then exits with code 1. [R
 | `400 { "error": "items[0]: amount must be a non-negative integer string" }` | A decimal amount such as `"12.5"` | Send the amount in the asset's smallest unit: `"12500000"` for 12.5 USDC |
 | `413` with `FST_ERR_CTP_BODY_TOO_LARGE` | The body is over 1 MiB, about 9,000 payment items | Split the run into several Dispatches |
 | `404 { "error": "not found" }` | No Dispatch has this id | Check the id, and that you are asking the same engine |
+| `409` with `IDEMPOTENCY_KEY_REUSED` | A different request was sent earlier with the same `Idempotency-Key` | Read the Dispatch the message names. If yours is a new payment, send it with a new key |
 | `409` with `ALREADY_CLAIMED` | Cancel came after the worker claimed the Dispatch | Nothing to do: it is being sent. See [Cancel a Dispatch](../guides/cancel.md). |
 
 [Errors](../errors.md) lists every code, and [Create a Dispatch](../openapi.yaml#create-a-dispatch) shows each `400` with its real message.
 
 ## A Dispatch stays `queued`
 
-Nothing has claimed it. The worker is not running, is pointed at a different database, or does not serve the chain. Check that the worker is up, that its `DATABASE_URL` matches the API's, and that the chain is in its `ENABLED_CHAINS`. The worker logs `worker started` with its chains when it starts, and `claimed queued dispatches` each time it picks work up.
+Either nothing has claimed it, or the RPC or the Signer is down and the engine is [waiting to try again](../lifecycle.md#when-the-rpc-or-the-signer-is-down).
 
-Every chain with transactions in flight must stay in `ENABLED_CHAINS`. Removing a chain while one of its transactions is `PENDING` stops confirmation tracking for every chain until issue #57 is fixed.
+In the second case the worker logs `outage before anything was sent; this dispatch is tried again` with the error. Fix the RPC or the Signer within an hour of the first try, and the payment goes out by itself.
+
+In the first case the worker is not running, is pointed at a different database, or does not serve the chain. It may also be waiting: `another worker is already running on this database` in its log means a second worker has the work, and `worker started` never follows. Check that the worker is up, that its `DATABASE_URL` matches the API's, and that the chain is in its `ENABLED_CHAINS`. The worker logs `worker started` with its chains when it starts, and `claimed queued dispatches` each time it picks work up.
+
+Every chain with transactions in flight should stay in `ENABLED_CHAINS`. When you remove one, its queued and pending work waits, the worker logs `work is waiting on a chain that is not enabled`, and it resumes once the chain is enabled again.
 
 For a Multisig Sender, `queued` also means waiting for a Proposal. On Base it waits behind an earlier Proposal on the same Safe ([below](#multisig-sender)).
 
@@ -52,9 +58,10 @@ Read `error.code`. Nothing that failed before signing was sent, so after you fix
 
 - **`INSUFFICIENT_FUNDS`.** The payer cannot cover it. `chainDetail.short` is the shortfall in the smallest unit. Top up the payer. On Solana remember fees and new token-account rent ([Funding Check](../lifecycle.md#the-funding-check)).
 - **`SIGNER_REFUSED`.** The key's policy refused the transaction. The message is `signer refused: <reason>`, with the same reason as the Signer's audit line. Fix the policy or the request. It is never retried.
-- **`SIGNER_UNREACHABLE`.** The worker could not get a usable signature. The message names the cause: [Troubleshoot from the engine's side](./signer.md#10-troubleshoot-from-the-engines-side) maps each one.
+- **`ALREADY_SENT`** (the item is `abandoned`). The chain already has a transaction for this signed payment, and `message` names it. Look it up before anyone signs the payment again ([a restored database](./signer.md#pay-only-from-signed-lists)).
+- **`SIGNER_UNREACHABLE`.** The worker could not get a usable signature for an hour. The message names the cause: [Troubleshoot from the engine's side](./signer.md#10-troubleshoot-from-the-engines-side) maps each one.
 - **`CHAIN_REJECTED`.** The chain refused or reverted it. `message` has the node's words, and `chainDetail` the raw detail, such as revert data.
-- **`RPC_UNAVAILABLE`.** The RPC timed out, rate-limited or returned a 5xx. Public endpoints rate-limit, so use your own RPC provider for real traffic.
+- **`RPC_UNAVAILABLE`.** The RPC timed out, rate-limited or returned a 5xx for an hour. Public endpoints rate-limit, so use your own RPC provider for real traffic.
 - **`NONCE_ALREADY_USED`.** Something else keeps sending from the Base Sender: a second engine, a wallet app or a script. The engine sends a payment whose nonce was taken again with a fresh nonce, up to 3 times, and fails it only after that. Nothing was paid. See [Another sender uses a Sender's wallet](#another-sender-uses-a-senders-wallet).
 
 ## Another sender uses a Sender's wallet
@@ -109,5 +116,7 @@ The console reads the same API with the token you sign in with, so the token mus
 **An item is `abandoned` with `APPROVAL_TIMEOUT`.** See [after a timeout](./multisig.md#what-the-engine-does-and-does-not-do-after-a-timeout). Check the chain before sending again.
 
 **`GS013` in a log or error on Safe.** The inner transfers cannot succeed as built, usually because the Safe lacks the balance. The proposal can never succeed as it is. Fund the Safe, or have the owners reject it.
+
+**A Dispatch waits for approval although an allowance is on.** Look at `multisig.allowance` in [List Senders](../openapi.yaml#list-senders), or at the Sender in the console. Every payment in the Dispatch must fit what is left, in its own token, to a recipient the limit allows, or the whole Dispatch waits. The worker logs the reason: `dispatch does not fit the allowance`, `the allowance could not be read` or `the allowance could not pay this Dispatch`. An empty `limits` means the engine's key has no limit, or `SOLANA_MULTISIG_SPENDING_LIMITS` names one that was edited and so has a new address.
 
 **The multisig changed after startup.** The startup checks run once, when the worker starts. After you change the members, permissions or owners, restart the worker so they run again.

@@ -34,7 +34,7 @@ describe('PostgresNonceHistoryStore (real Postgres)', () => {
     ]);
   });
 
-  it('the real unique index makes recordNonce a no-op for an already-recorded (chain, sender, nonce)', async () => {
+  it('keeps one record per (chain, sender, nonce), with the latest hash', async () => {
     await store.recordNonce({
       chain: 'base',
       senderAddress: '0xsender',
@@ -49,7 +49,7 @@ describe('PostgresNonceHistoryStore (real Postgres)', () => {
     });
 
     expect(await store.listNonceHistory('base', '0xsender')).toEqual([
-      { chain: 'base', senderAddress: '0xsender', nonce: 0, hash: '0xoriginal' },
+      { chain: 'base', senderAddress: '0xsender', nonce: 0, hash: '0xreplacement' },
     ]);
   });
 

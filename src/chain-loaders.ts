@@ -6,6 +6,7 @@ import {
   BASE_REORG_RECHECK_WINDOW_MS,
   BaseChainHandler,
 } from './chain-handler/base/base-chain-handler.js';
+import { SafeAllowance } from './chain-handler/base/safe/safe-allowance.js';
 import { SafeApproval } from './chain-handler/base/safe/safe-approval.js';
 import {
   resolveBaseSafeConfig,
@@ -19,6 +20,7 @@ import {
   resolveSolanaMultisigConfig,
   type SolanaMultisigConfig,
 } from './chain-handler/solana/multisig/multisig-config.js';
+import { SquadsAllowance } from './chain-handler/solana/multisig/squads-allowance.js';
 import { SquadsApproval } from './chain-handler/solana/multisig/squads-approval.js';
 import { runMultisigStartupChecks } from './chain-handler/solana/multisig/startup-checks.js';
 import {
@@ -32,6 +34,7 @@ import {
 } from './chain-registry/chain-registry.js';
 import { config } from './config.js';
 import type { CoordinatorSender, StuckHandlingConfig } from './coordinator/coordinator.js';
+import type { EvmCall } from './domain/call.js';
 import type { Chain } from './domain/chain.js';
 import type { SenderAddress } from './domain/sender.js';
 import { PostgresNonceHistoryStore } from './repository/postgres-nonce-history-store.js';
@@ -39,7 +42,7 @@ import { db, queryClient } from './db/client.js';
 import { logger } from './logger.js';
 import { fetchWithTimeout } from './rpc-timeout.js';
 import { SignerClient } from './signer/client.js';
-import { AssetRegistry } from './asset-registry/asset-registry.js';
+import { AssetRegistry, type AssetLookup } from './asset-registry/asset-registry.js';
 import { configuredAssets } from './asset-registry/configured-assets.js';
 import {
   KNOWN_ASSETS_CHANNEL,
@@ -47,7 +50,7 @@ import {
   watchRegistry,
 } from './asset-registry/watch.js';
 import { ContractRegistry } from './contract-registry/contract-registry.js';
-import type { ReadToken } from './chain-handler/chain-handler.js';
+import type { AllowanceCapability, ReadToken } from './chain-handler/chain-handler.js';
 import { readBaseToken } from './chain-handler/base/token-reads.js';
 import { readSolanaToken } from './chain-handler/solana/token-reads.js';
 import { baseNetwork, solanaNetwork, type Network } from './api/network.js';
@@ -126,7 +129,8 @@ const chainLoaders: Record<Chain, ChainSendersLoader> = {
       registered.push(
         await named(spec.name, async () => {
           // #73 (ADR-0049): `single` is a no-op; `multisig` refuses to start before anything is sent.
-          const multisig = await verifyMultisigSender(connection, signer, spec);
+          const verified = await verifyMultisigSender(connection, signer, spec, solanaAssets);
+          const multisig = verified?.config;
           if (!spec.address) throw noSenderAddress(chain);
           const handler = new SolanaChainHandler({
             connection,
@@ -141,6 +145,7 @@ const chainLoaders: Record<Chain, ChainSendersLoader> = {
                     signerClient: signer ?? noSigner,
                     multisig,
                     assets: solanaAssets,
+                    ...(verified?.allowance ? { allowance: verified.allowance } : {}),
                     // An 'auto' price is not applied to a Proposal: it is not time-critical, and Approvers take hours.
                     ...(typeof config.solana.computeUnitPriceMicroLamports === 'number'
                       ? {
@@ -238,10 +243,11 @@ async function verifyMultisigSender(
   connection: Connection,
   signer: SignerClient | undefined,
   spec: SolanaSenderSpec,
-): Promise<SolanaMultisigConfig | undefined> {
+  assets: AssetLookup<'solana'>,
+): Promise<{ config: SolanaMultisigConfig; allowance?: SquadsAllowance } | undefined> {
   const multisig = resolveSolanaMultisigConfig(spec.settings);
   if (multisig === undefined) return undefined;
-  const { warnings } = await runMultisigStartupChecks({
+  const { warnings, signerPins } = await runMultisigStartupChecks({
     config: multisig,
     senderAddress: spec.address,
     readMultisig: (address) => readMultisigState(connection, address),
@@ -257,7 +263,44 @@ async function verifyMultisigSender(
     },
     'Solana multisig sender checks passed',
   );
-  return multisig;
+  if (!multisig.allowance) return { config: multisig };
+  const { computeUnitPriceMicroLamports, maxComputeUnitPriceMicroLamports } = config.solana;
+  const allowance = new SquadsAllowance({
+    connection,
+    multisig,
+    assets,
+    maxComputeUnitPriceMicroLamports:
+      computeUnitPriceMicroLamports === 'auto'
+        ? maxComputeUnitPriceMicroLamports
+        : computeUnitPriceMicroLamports,
+    allowedRecipients: signerPins?.allowedRecipients ?? null,
+  });
+  await logAllowance(spec.name, allowance);
+  return { config: multisig, allowance };
+}
+
+/**
+ * ADR-0069: says at startup what the allowance covers. Having none yet is
+ * not an error: everything is approved as before until the Approvers set one.
+ */
+async function logAllowance(
+  sender: string,
+  allowance: Pick<AllowanceCapability, 'readLimits'>,
+): Promise<void> {
+  const limits = await allowance.readLimits();
+  if (!limits.ok) {
+    logger.warn(
+      { sender, error: limits.error },
+      'the allowance is on, but its limits could not be read; payments go to approval until they can',
+    );
+  } else if (limits.value.length === 0) {
+    logger.warn(
+      { sender },
+      "the allowance is on, but the multisig has given the engine's key no spending limit; every payment goes to approval",
+    );
+  } else {
+    logger.info({ sender, limits: limits.value }, 'the allowance is on');
+  }
 }
 
 /** #82: Base's Safe Sender startup checks (safe/startup-checks.ts), wired to the real RPC, Safe Transaction Service and, in the worker, the Signer. */
@@ -281,7 +324,7 @@ async function verifySafeSender(
     apiKey: safe.apiKey,
     timeoutMs: config.rpcTimeoutMs,
   });
-  const { warnings } = await runSafeStartupChecks({
+  const { warnings, signerPins } = await runSafeStartupChecks({
     config: safe,
     chainId: config.base.chainId,
     service,
@@ -295,19 +338,27 @@ async function verifySafeSender(
   );
   // The handler is built after the approval (it takes the approval as a dependency), so `prepare` is bound late.
   let handler: BaseChainHandler | undefined;
+  const shared = {
+    config: safe,
+    chainId: config.base.chainId,
+    client: readClient,
+    assets: assets.forChain('base'),
+    prepare: (items: EvmCall[], sender: string) => {
+      if (!handler) throw new Error('the Base handler is not ready to prepare a Safe execute');
+      return handler.prepare(items, sender);
+    },
+  };
+  const allowance = safe.allowance
+    ? new SafeAllowance({ ...shared, allowedRecipients: signerPins?.allowedRecipients ?? null })
+    : undefined;
+  if (allowance) await logAllowance(spec.name, allowance);
   return {
     config: safe,
     approval: new SafeApproval({
-      config: safe,
-      chainId: config.base.chainId,
-      client: readClient,
+      ...shared,
       signer: signer ?? noSigner,
       service,
-      assets: assets.forChain('base'),
-      prepare: (items, sender) => {
-        if (!handler) throw new Error('the Base handler is not ready to prepare a Safe execute');
-        return handler.prepare(items, sender);
-      },
+      ...(allowance ? { allowance } : {}),
     }),
     bindHandler: (built) => {
       handler = built;
@@ -640,6 +691,19 @@ export function senderReadsFor(registry: ChainRegistry, store: DispatchStore): S
       } catch (cause) {
         return unavailable(chain, cause);
       }
+    },
+    readAllowance: async (chain, senderAddress) => {
+      const allowance = registry.senders.find(
+        (sender) =>
+          sender.chain === chain &&
+          (sender.address ?? variablesSenderAddress[chain]()) === senderAddress,
+      )?.handler.approval?.allowance;
+      if (!allowance) return null;
+      const limits = await allowance.readLimits();
+      if (!limits.ok) {
+        logger.warn({ chain, error: limits.error }, 'senders: allowance read failed');
+      }
+      return limits;
     },
     listCommitted: (chain, holder, timedOutSince, senderAddress) =>
       store.listCommitted(chain, holder, timedOutSince, senderAddress),

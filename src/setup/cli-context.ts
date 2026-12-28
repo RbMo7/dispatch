@@ -8,10 +8,12 @@ import pino from 'pino';
 import { createPublicClient, http, TransactionReceiptNotFoundError, type Hex } from 'viem';
 
 import { BaseChainHandler } from '../chain-handler/base/base-chain-handler.js';
+import { SafeAllowance } from '../chain-handler/base/safe/safe-allowance.js';
 import { readSafeState } from '../chain-handler/base/safe/safe-reads.js';
 import { SafeTxServiceClient } from '../chain-handler/base/safe/tx-service-client.js';
-import type { ChainHandler } from '../chain-handler/chain-handler.js';
+import type { AllowanceCapability, ChainHandler } from '../chain-handler/chain-handler.js';
 import { readMultisigState } from '../chain-handler/solana/multisig/multisig-account.js';
+import { SquadsAllowance } from '../chain-handler/solana/multisig/squads-allowance.js';
 import { SolanaChainHandler } from '../chain-handler/solana/solana-chain-handler.js';
 import { AssetRegistry } from '../asset-registry/asset-registry.js';
 import { configuredAssets } from '../asset-registry/configured-assets.js';
@@ -79,6 +81,9 @@ export function cliContext(env: Env): { context: CheckContext; close: () => Prom
     multisigStartup: memo((setup: SenderSetup): Promise<MultisigStartup> =>
       chains(setup.chain).multisigStartup(setup, (address) => context.signer!.readPins(address)),
     ),
+    allowanceLimits: memo(async (setup: SenderSetup) =>
+      (await chains(setup.chain).allowance(setup)).readLimits(),
+    ),
     apiEnvironment: () => (apiEnvironment ??= composeApiEnvironment(env, timeoutMs)),
     consoleBuilt: () => existsSync(ENGINE_WEB_ROOT),
     now: () => new Date(),
@@ -92,6 +97,7 @@ type ChainAccess = {
     setup: SenderSetup,
     readPins: (address: string) => Promise<PolicyRead>,
   ) => Promise<MultisigStartup>;
+  allowance: (setup: SenderSetup) => Promise<Pick<AllowanceCapability, 'readLimits'>>;
 };
 
 /** A handler's own balance read, built once; a handler that cannot be built answers every read with why. */
@@ -196,6 +202,16 @@ const CHAIN_READS: Record<Chain, ChainAccessFactory> = {
           readSignerPins: readPins,
         });
       },
+      allowance: async (setup) => {
+        if (setup.multisig?.kind !== 'squads') throw new Error('not a Squads Sender');
+        return new SquadsAllowance({
+          connection: connect(),
+          multisig: setup.multisig.config,
+          assets: (await knownAssets()).forChain('solana'),
+          allowedRecipients: null,
+          logger: silent,
+        });
+      },
     };
   },
   base: (config, timeoutMs, anySender, knownAssets) => {
@@ -247,6 +263,17 @@ const CHAIN_READS: Record<Chain, ChainAccessFactory> = {
           }),
           readSafe: (address) => readSafeState(connect(), address),
           readSignerPins: readPins,
+        });
+      },
+      allowance: async (setup) => {
+        if (setup.multisig?.kind !== 'safe') throw new Error('not a Safe Sender');
+        return new SafeAllowance({
+          config: setup.multisig.config,
+          chainId: config.base.chainId,
+          client: connect(),
+          assets: (await knownAssets()).forChain('base'),
+          prepare: () => Promise.reject(new Error('a setup check pays nothing')),
+          allowedRecipients: null,
         });
       },
     };

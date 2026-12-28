@@ -7,7 +7,7 @@ A Managed Dispatch has a status, and so does each of its items. Act on the item 
 ## From submitted to confirmed
 
 1. **Stored.** `POST /v1/dispatch` checks the request and stores it. Every item is `queued`. Nothing has checked a balance, signed anything or touched the chain, so the `202` answer carries no chain result.
-2. **Claimed.** The worker looks for queued Dispatches every two seconds, between rounds of work, and claims yours. From here it cannot be cancelled.
+2. **Claimed.** The worker looks for queued Dispatches every two seconds, between rounds of work, and claims yours. From here it cannot be cancelled, unless [an outage](#when-the-rpc-or-the-signer-is-down) puts it back in the queue.
 3. **Checked.** The [Funding Check](#the-funding-check) adds up what the Dispatch needs, per asset and payer, and compares that with the balances on chain. If the payer cannot cover all of it, every item fails now with `INSUFFICIENT_FUNDS`, before anything is signed.
 4. **Built and signed.** The worker builds each transaction and assigns its nonce. The Signer signs it if the key's policy allows, and the worker checks that the signature comes from the Sender's key.
 5. **Written down, then sent.** The worker writes the signed transaction and its hash to Postgres before it sends it, so a crash can never lose track of a transaction that might land. The item is `broadcasting`.
@@ -34,7 +34,7 @@ The top-level `status` of a Managed Dispatch is one of these:
 
 | Status | Means |
 | --- | --- |
-| `queued` | Stored and not claimed yet. It can be cancelled. |
+| `queued` | Stored and not claimed yet, or waiting out [an outage](#when-the-rpc-or-the-signer-is-down) with nothing sent. It can be cancelled. |
 | `held` | Stored, and waiting for the operator to release it because it matched a [Flag Rule](./guides/flag-rules.md). It can be cancelled. |
 | `broadcasting` | Claimed, and at least one item is still in progress: `queued`, `awaiting_approval` or `broadcasting`. |
 | `confirmed` | Every item is `confirmed`. |
@@ -52,14 +52,15 @@ A Relay Dispatch's one status can be any item status except `awaiting_approval`,
 
 `failed` means the payment did not happen and will not happen. Sending it again is safe.
 
-`abandoned` means nobody knows yet. Two cases produce it:
+`abandoned` means check before you pay again. Three cases produce it:
 
 - **A Base transaction that never got an answer.** After 15 minutes with no outcome, the engine stops waiting. With [Retry Policy](#retry-policy-and-stuck-transactions) on, it first tries higher fees, and abandons only once it cannot raise them any more. The transaction stays valid and may still be mined, so the engine keeps checking it at a low rate for a while and reports it if it lands.
 - **A multisig Proposal nobody decided on by its deadline.** The error code is `APPROVAL_TIMEOUT`. An Approver may still approve it and someone else may execute it. The engine keeps reading the Proposal for 30 days after the deadline, and moves the item to `confirmed` or `failed` once if it sees an outcome. [Pay from a multisig](./guides/multisig.md#after-a-timeout) has the details.
+- **A [signed payment](./guides/signed-payments.md) the chain already has a transaction for.** The error code is `ALREADY_SENT`, and `message` names the transaction. The engine does not know that transaction, for example after a restored database backup, and the Signer refused to sign another.
 
 A late outcome reaches you only through `GET /v1/dispatch/{id}` and the engine's logs.
 
-Solana transactions are never `abandoned`. A Solana blockhash expires at a known block height, so the engine can prove a transaction can never land. It then sends a fresh one, up to 3 times, and after that the item is `failed`.
+A Solana transaction is never `abandoned` for want of an answer. A Solana blockhash expires at a known block height, so the engine can prove a transaction can never land. It then sends a fresh one, up to 3 times, and after that the item is `failed`.
 
 ## `broadcasting` covers an unknown send
 
@@ -69,6 +70,18 @@ While an item is `broadcasting`, its `transactionHash` can change:
 
 - On Base with Retry Policy on, a fee bump replaces the transaction with a new one at the same nonce. `transactionHash` is the latest version until one lands. Then it is the one that landed, which may be the original.
 - On Solana, a resubmission after expiry is a new transaction with a new hash.
+
+## When the RPC or the Signer is down
+
+If the chain's RPC or the Signer does not answer before anything was sent, the Dispatch does not fail. It goes back to `queued` and the engine tries it again, first after 15 seconds and then less often, up to every 5 minutes. This also covers a balance the Funding Check cannot read.
+
+After an hour of this the items become `failed` with `RPC_UNAVAILABLE` or `SIGNER_UNREACHABLE`. Nothing was sent, so you can send them again with a new `Idempotency-Key`.
+
+- While it waits you can [cancel it](./guides/cancel.md), as with any `queued` Dispatch.
+- It goes out with the fees of the moment it is sent, not of the moment you submitted it.
+- If some of its items were already sent, those carry on, and the others are tried again after a few minutes. The Dispatch then reads `broadcasting` and cannot be cancelled.
+
+An answer is never retried. A refusal by the Signer's policy, a call the chain rejects or a balance that is too low fails at once.
 
 ## The Funding Check
 
@@ -85,7 +98,7 @@ For each asset, the check adds up everything a Dispatch needs from each payer:
 - **The real payer.** Each amount is checked against whoever pays it. The Sender pays almost everything. A Bulk Call's ERC-20 items are paid from the aggregator contract's own balance, so they are checked against the aggregator.
 - **Money already promised, for a Multisig Sender.** Open Proposals, Calls waiting to be proposed, and timed-out Proposals the engine still watches all hold back part of the balance. The check subtracts that `committed` amount first, so a second Dispatch cannot spend what the first is waiting to pay.
 
-A `call` item is not counted, not even the `value` a Base call sends. The engine does not read what your encoded call spends, so make sure the Sender holds enough for your calls yourself. If the engine cannot read a balance at all, for example because the RPC is down, it fails the affected items rather than send them unchecked.
+A `call` item is not counted, not even the `value` a Base call sends. The engine does not read what your encoded call spends, so make sure the Sender holds enough for your calls yourself. If the engine cannot read a balance at all, for example because the RPC is down, it never sends the items unchecked. The Dispatch [waits and is tried again](#when-the-rpc-or-the-signer-is-down).
 
 A Dispatch the payer cannot cover in full fails as a whole: every item is `failed` with the same `INSUFFICIENT_FUNDS`, whose `chainDetail` names the first asset that is short and by how much, counting the Dispatches admitted before it. Nothing of it is signed, so no half-paid Dispatch goes out. The check is a snapshot at claim time. If something else spends from the Sender between the check and the send, the chain can still refuse a transaction, and the item fails with `INSUFFICIENT_FUNDS` from the chain instead.
 

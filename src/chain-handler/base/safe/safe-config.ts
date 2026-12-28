@@ -16,6 +16,8 @@ export type BaseSafeConfig = {
   approvalRewatchWindowMs: number;
   /** #83: the most Calls in one Safe proposal (one MultiSend). A Dispatch bigger than this becomes several proposals, one at a time. */
   bundleLimit: number;
+  /** ADR-0069: pay from the executor's allowance on the Safe, when a Dispatch fits it. */
+  allowance: boolean;
 };
 
 /** The unparsed `BASE_*` settings, exactly as config.ts reads them. */
@@ -30,6 +32,8 @@ export type RawBaseSafeSettings = {
   approvalRewatchWindowMs: string;
   /** Optional: unset or empty means the default. */
   bundleLimit?: string;
+  /** Optional: unset or empty means off. */
+  allowance?: string;
 };
 
 export const DEFAULT_APPROVAL_DEADLINE_MS = 72 * 60 * 60 * 1000;
@@ -44,6 +48,22 @@ const DEFAULT_TX_SERVICE_URLS: Record<number, string> = {
   8453: 'https://api.safe.global/tx-service/base',
   84532: 'https://api.safe.global/tx-service/basesep',
 };
+
+/**
+ * ADR-0069: `true` turns the allowance on; unset, empty or `false` leaves it
+ * off. Anything else is a problem, so a typo never reads as either.
+ */
+export function parseAllowanceSwitch(
+  name: string,
+  value: string | undefined,
+  problems: string[],
+): boolean {
+  const text = (value ?? '').trim();
+  if (text !== '' && text !== 'true' && text !== 'false') {
+    problems.push(`${name} must be "true" or "false", got "${value}"`);
+  }
+  return text === 'true';
+}
 
 /**
  * `single` (the default) is today's behavior and returns `undefined`.
@@ -66,6 +86,7 @@ export function resolveBaseSafeConfig(
         ['BASE_SAFE_EXECUTOR_ADDRESS', raw.safeExecutorAddress],
         ['BASE_SAFE_API_KEY', raw.apiKey],
         ['BASE_SAFE_BUNDLE_LIMIT', raw.bundleLimit ?? ''],
+        ['BASE_SAFE_ALLOWANCE', raw.allowance === 'false' ? '' : (raw.allowance ?? '')],
       ] as const
     )
       .filter(([, value]) => value.trim() !== '')
@@ -159,6 +180,8 @@ export function resolveBaseSafeConfig(
     }
   }
 
+  const allowance = parseAllowanceSwitch('BASE_SAFE_ALLOWANCE', raw.allowance, problems);
+
   if (problems.length > 0 || !safeAddress || !executorAddress) {
     throw new Error(`invalid Safe sender config:\n${problems.map((p) => `  - ${p}`).join('\n')}`);
   }
@@ -171,5 +194,6 @@ export function resolveBaseSafeConfig(
     approvalDeadlineMs,
     approvalRewatchWindowMs,
     bundleLimit,
+    allowance,
   };
 }

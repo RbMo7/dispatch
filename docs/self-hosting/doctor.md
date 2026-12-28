@@ -79,7 +79,8 @@ Id `configuration.tokens`. Runs in doctor and the API, the process that holds bo
 
 Checks the API's bearer tokens, without showing them:
 
-- It fails when `AUTH_TOKEN` is unset, is the development default `dev-secret`, or is shorter than 32 characters. Anyone who guesses it can submit and cancel Dispatches.
+- It fails when `AUTH_TOKEN` is unset or is `dev-secret`, a value once published in this repository. The API does not start with either.
+- It fails when `AUTH_TOKEN` is shorter than 32 characters. Anyone who guesses it can submit and cancel Dispatches.
 - It fails when `OPERATOR_TOKEN` equals `AUTH_TOKEN` or is shorter than 32 characters. An application holding the operator token could release its own held Dispatches.
 - It warns when `OPERATOR_TOKEN` is unset. The console is then read-only, and no Flag Rule can hold a Dispatch.
 
@@ -142,7 +143,7 @@ Fix: point the RPC variable at the network you mean, or on Base set `BASE_CHAIN_
 
 Id `signer.reachable`. Runs in doctor and the worker.
 
-Checks that the Signer at `SIGNER_URL` answers and accepts `SIGNER_AUTH_TOKEN`, by reading the policy of a Sender's key. That read never signs anything. It fails when `SIGNER_AUTH_TOKEN` is unset, when the Signer refuses the token, when nothing answers, or when the answer is not from a Signer. It warns when no enabled chain has a Sender to ask about. Without the Signer, every payment fails with `SIGNER_UNREACHABLE`. Fix: set `SIGNER_AUTH_TOKEN` to the Signer's own value, or start the Signer with `docker compose up -d signer`, or point `SIGNER_URL` at it.
+Checks that the Signer at `SIGNER_URL` answers and accepts `SIGNER_AUTH_TOKEN`, by reading the policy of a Sender's key. That read never signs anything. It fails when `SIGNER_AUTH_TOKEN` is unset, when the Signer refuses the token, when nothing answers, or when the answer is not from a Signer. It warns when no enabled chain has a Sender to ask about. Without the Signer, every payment waits, and after an hour fails with `SIGNER_UNREACHABLE`. Fix: set `SIGNER_AUTH_TOKEN` to the Signer's own value, or start the Signer with `docker compose up -d signer`, or point `SIGNER_URL` at it.
 
 ### Key held
 
@@ -210,6 +211,12 @@ Checks the engine's own key against the multisig:
 - On Safe the executor must be a registered delegate of the Safe and must not be one of its owners.
 
 A key that can vote could approve its own proposals. A key that is not a member or delegate cannot propose at all. The worker refuses to start on the same failures. Fix: change the member's permissions in the Squads app, or have a Safe owner register the executor as a delegate, as [Set up a multisig Sender](./multisig.md) describes.
+
+### Allowance has a limit
+
+Id `multisig.allowance`. Runs in doctor and the worker, once per Multisig Sender whose [allowance](./multisig.md#pay-within-an-allowance) is on.
+
+Reads the spending limits the Approvers gave the engine's key. It warns when there are none, and when they cannot be read, because every payment then waits for approval. Some Solana RPC providers do not serve `getProgramAccounts`, the call that finds the limits, or serve it only on a paid plan. Fix: have the Approvers give the key a limit, use an RPC that serves the call, or name the limits in `SOLANA_MULTISIG_SPENDING_LIMITS`.
 
 ## Console
 

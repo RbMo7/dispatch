@@ -92,6 +92,12 @@ export class InMemoryDispatchStore implements DispatchStore {
   /** Injectable so orchestration tests (e.g. the ABANDONED timeout) can control elapsed time deterministically. */
   constructor(private readonly now: () => Date = () => new Date()) {}
 
+  findDispatchByIdempotencyKey(idempotencyKey: string): Promise<Dispatch | null> {
+    return Promise.resolve(
+      [...this.dispatches.values()].find((d) => d.idempotencyKey === idempotencyKey) ?? null,
+    );
+  }
+
   createDispatch<C extends Chain>(input: NewDispatchInput<C>): Promise<Dispatch<C>> {
     const existing = [...this.dispatches.values()].find(
       (dispatch) => dispatch.idempotencyKey === input.idempotencyKey,
@@ -108,6 +114,7 @@ export class InMemoryDispatchStore implements DispatchStore {
       status: input.hold?.length ? 'held' : 'queued',
       retryPolicy: input.retryPolicy,
       bulkCall: input.bulkCall ?? null,
+      signedPayments: input.signedPayments ?? null,
       createdAt: this.now(),
       claimedAt: null,
       firstClaimedAt: null,
@@ -153,13 +160,14 @@ export class InMemoryDispatchStore implements DispatchStore {
     for (const dispatch of this.dispatches.values()) {
       if (claimed.length >= limit) break;
       if (dispatch.status !== 'queued' || !chains.includes(dispatch.chain)) continue;
-
       const now = this.now();
+      if (dispatch.claimedAt && dispatch.claimedAt > now) continue;
+
       const broadcasting: Dispatch = {
         ...dispatch,
         status: 'broadcasting',
         claimedAt: now,
-        firstClaimedAt: now,
+        firstClaimedAt: dispatch.firstClaimedAt ?? now,
       };
       this.dispatches.set(dispatch.id, broadcasting);
       claimed.push(broadcasting);
@@ -180,16 +188,26 @@ export class InMemoryDispatchStore implements DispatchStore {
         continue;
       }
       const now = this.now();
+      if (dispatch.claimedAt && dispatch.claimedAt > now) continue;
       const broadcasting: Dispatch = {
         ...dispatch,
         status: 'broadcasting',
         claimedAt: now,
-        firstClaimedAt: now,
+        firstClaimedAt: dispatch.firstClaimedAt ?? now,
       };
       this.dispatches.set(dispatch.id, broadcasting);
       claimed.push(broadcasting);
     }
     return Promise.resolve(claimed);
+  }
+
+  requeueUnsent(dispatchId: string, notBefore: Date): Promise<void> {
+    const dispatch = this.dispatches.get(dispatchId);
+    const sent = [...this.transactions.values()].some((t) => t.dispatchId === dispatchId);
+    if (dispatch?.status === 'broadcasting' && !sent) {
+      this.dispatches.set(dispatchId, { ...dispatch, status: 'queued', claimedAt: notBefore });
+    }
+    return Promise.resolve();
   }
 
   assignUnassignedDispatches(sender: SenderRef): Promise<number> {
@@ -565,6 +583,18 @@ export class InMemoryDispatchStore implements DispatchStore {
     );
   }
 
+  listAllowanceInFlight(sender: SenderRef): Promise<Transaction[]> {
+    return Promise.resolve(
+      [...this.transactions.values()].filter(
+        (t) =>
+          t.status === 'PENDING' &&
+          t.chain === sender.chain &&
+          t.proposalId === null &&
+          this.dispatches.get(t.dispatchId)?.senderAddress === sender.address,
+      ),
+    );
+  }
+
   touchClaims(dispatchIds: string[]): Promise<void> {
     for (const id of dispatchIds) {
       const dispatch = this.dispatches.get(id);
@@ -574,6 +604,7 @@ export class InMemoryDispatchStore implements DispatchStore {
   }
 
   recordCallFailure(input: NewFailedCallInput): Promise<Transaction> {
+    const abandoned = input.status === 'ABANDONED';
     const transaction: Transaction = {
       id: randomUUID(),
       dispatchId: input.dispatchId,
@@ -581,12 +612,12 @@ export class InMemoryDispatchStore implements DispatchStore {
       chain: input.chain,
       hash: null,
       signedBytes: null,
-      status: 'FAILED',
+      status: input.status ?? 'FAILED',
       error: input.error,
       broadcastAt: null,
-      abandonedAt: null,
+      abandonedAt: abandoned ? this.now() : null,
       confirmedAt: null,
-      failedAt: this.now(),
+      failedAt: abandoned ? null : this.now(),
       lastCheckedAt: null,
       lastBroadcastAt: null,
       sentAt: null,
@@ -606,23 +637,23 @@ export class InMemoryDispatchStore implements DispatchStore {
       .filter(
         (transaction) => transaction.status === 'PENDING' && chains.includes(transaction.chain),
       )
-      .sort(
-        (a, b) =>
-          (a.lastCheckedAt?.getTime() ?? -Infinity) - (b.lastCheckedAt?.getTime() ?? -Infinity) ||
-          (a.broadcastAt?.getTime() ?? 0) - (b.broadcastAt?.getTime() ?? 0),
-      )
+      .sort(leastRecentlyChecked((t) => t.broadcastAt))
       .slice(0, limit);
+    return Promise.resolve(this.stampChecked(pending));
+  }
 
+  private stampChecked(checked: Transaction[]): Transaction[] {
     const lastCheckedAt = this.now();
-    const stamped = pending.map((transaction) => ({ ...transaction, lastCheckedAt }));
+    const stamped = checked.map((transaction) => ({ ...transaction, lastCheckedAt }));
     for (const transaction of stamped) this.transactions.set(transaction.id, transaction);
-    return Promise.resolve(stamped);
+    return stamped;
   }
 
   listAbandonedTransactions(
     chains: ChainScope,
     limit: number,
     notAbandonedBefore: Date,
+    uncheckedSince?: Date,
   ): Promise<Transaction[]> {
     const abandoned = [...this.transactions.values()]
       .filter(
@@ -630,18 +661,20 @@ export class InMemoryDispatchStore implements DispatchStore {
           transaction.status === 'ABANDONED' &&
           transaction.hash !== null &&
           chains.includes(transaction.chain) &&
-          (transaction.abandonedAt?.getTime() ?? 0) >= notAbandonedBefore.getTime(),
+          (transaction.abandonedAt?.getTime() ?? 0) >= notAbandonedBefore.getTime() &&
+          uncheckedBefore(transaction, uncheckedSince),
       )
-      .sort((a, b) => (a.abandonedAt?.getTime() ?? 0) - (b.abandonedAt?.getTime() ?? 0))
+      .sort(leastRecentlyChecked((t) => t.abandonedAt))
       .slice(0, limit);
 
-    return Promise.resolve(abandoned);
+    return Promise.resolve(this.stampChecked(abandoned));
   }
 
   listRecentlyConfirmedTransactions(
     chain: Chain,
     limit: number,
     notConfirmedBefore: Date,
+    uncheckedSince?: Date,
   ): Promise<Transaction[]> {
     const confirmed = [...this.transactions.values()]
       .filter(
@@ -650,12 +683,13 @@ export class InMemoryDispatchStore implements DispatchStore {
           transaction.status === 'CONFIRMED' &&
           // A Call a proposal's other executor confirmed (#88) has no signed bytes of ours to re-check.
           transaction.signedBytes !== null &&
-          (transaction.confirmedAt?.getTime() ?? 0) >= notConfirmedBefore.getTime(),
+          (transaction.confirmedAt?.getTime() ?? 0) >= notConfirmedBefore.getTime() &&
+          uncheckedBefore(transaction, uncheckedSince),
       )
-      .sort((a, b) => (a.confirmedAt?.getTime() ?? 0) - (b.confirmedAt?.getTime() ?? 0))
+      .sort(leastRecentlyChecked((t) => t.confirmedAt))
       .slice(0, limit);
 
-    return Promise.resolve(confirmed);
+    return Promise.resolve(this.stampChecked(confirmed));
   }
 
   recordBroadcast(transactionId: string, hash: string, error?: DispatchError): Promise<void> {
@@ -678,35 +712,61 @@ export class InMemoryDispatchStore implements DispatchStore {
     });
   }
 
-  createReplacementTransaction(
-    predecessorId: string,
+  replaceTransactions(
+    predecessorIds: readonly string[],
     replacement: { signedBytes: string; hash: string },
-  ): Promise<Transaction> {
-    const predecessor = this.transactions.get(predecessorId);
-    if (!predecessor) return Promise.reject(new Error(`Unknown transaction: ${predecessorId}`));
+    dead?: { reason?: DispatchError; olderVersionIds?: readonly string[] },
+  ): Promise<Transaction[] | null> {
+    return this.settleWith(() => {
+      const predecessors = predecessorIds.map((id) => this.requireTransaction(id));
+      if (predecessors.some((t) => t.status !== 'PENDING')) return null;
 
-    const now = this.now();
-    const transaction: Transaction = {
-      ...predecessor,
-      id: randomUUID(),
-      signedBytes: replacement.signedBytes,
-      hash: replacement.hash,
-      status: 'PENDING',
-      error: null,
-      broadcastAt: now,
-      abandonedAt: null,
-      confirmedAt: null,
-      failedAt: null,
-      lastCheckedAt: null,
-      lastBroadcastAt: now,
-      sentAt: null,
-      replacesTransactionId: predecessor.id,
-      feeBumpAttempts: predecessor.feeBumpAttempts + 1,
-    };
-    this.transactions.set(transaction.id, transaction);
-    this.attempts.set(transaction.id, []);
-    this.transactions.set(predecessorId, { ...predecessor, status: 'REPLACED' });
-    return Promise.resolve(transaction);
+      const now = this.now();
+      const replacements = predecessors.map((predecessor): Transaction => ({
+        ...predecessor,
+        id: randomUUID(),
+        signedBytes: replacement.signedBytes,
+        hash: replacement.hash,
+        status: 'PENDING',
+        error: null,
+        broadcastAt: now,
+        abandonedAt: null,
+        confirmedAt: null,
+        failedAt: null,
+        lastCheckedAt: null,
+        lastBroadcastAt: now,
+        sentAt: null,
+        replacesTransactionId: predecessor.id,
+        feeBumpAttempts: predecessor.feeBumpAttempts + 1,
+      }));
+      for (const transaction of replacements) {
+        this.transactions.set(transaction.id, transaction);
+        this.attempts.set(transaction.id, []);
+      }
+      for (const predecessor of predecessors) {
+        this.transactions.set(predecessor.id, {
+          ...predecessor,
+          status: dead ? 'DROPPED' : 'REPLACED',
+          ...(dead?.reason ? { error: dead.reason } : {}),
+        });
+      }
+      this.setStatus(dead?.olderVersionIds ?? [], 'DROPPED');
+      return replacements;
+    });
+  }
+
+  listReplacedVersions(dispatchId: string, callIndex: number): Promise<Transaction[]> {
+    return Promise.resolve(
+      [...this.transactions.values()].filter(
+        (t) => t.dispatchId === dispatchId && t.callIndex === callIndex && t.status === 'REPLACED',
+      ),
+    );
+  }
+
+  private setStatus(transactionIds: readonly string[], status: Transaction['status']): void {
+    for (const id of transactionIds) {
+      this.transactions.set(id, { ...this.requireTransaction(id), status });
+    }
   }
 
   listTransactionsByHash(hash: string): Promise<Transaction[]> {
@@ -732,14 +792,15 @@ export class InMemoryDispatchStore implements DispatchStore {
     });
   }
 
-  undoReplacement(replacementId: string): Promise<void> {
+  undoReplacements(replacementIds: readonly string[]): Promise<void> {
     return this.settle(() => {
-      const replacement = this.requireTransaction(replacementId);
-      if (!replacement.replacesTransactionId)
-        throw new Error(`Not a replacement transaction: ${replacementId}`);
-      const predecessor = this.requireTransaction(replacement.replacesTransactionId);
-      this.transactions.set(replacementId, { ...replacement, status: 'DROPPED' });
-      this.transactions.set(predecessor.id, { ...predecessor, status: 'PENDING' });
+      const predecessorIds = replacementIds.map((id) => {
+        const { replacesTransactionId } = this.requireTransaction(id);
+        if (!replacesTransactionId) throw new Error(`Not a replacement transaction: ${id}`);
+        return replacesTransactionId;
+      });
+      this.setStatus(replacementIds, 'DROPPED');
+      this.setStatus(predecessorIds, 'PENDING');
     });
   }
 
@@ -833,7 +894,11 @@ export class InMemoryDispatchStore implements DispatchStore {
     });
   }
 
-  markFailed(transactionId: string, error: DispatchError): Promise<void> {
+  markFailed(
+    transactionId: string,
+    error: DispatchError,
+    otherVersionIds: readonly string[] = [],
+  ): Promise<void> {
     return this.settle(() => {
       const transaction = this.requireTransaction(transactionId);
       this.transactions.set(transactionId, {
@@ -842,28 +907,38 @@ export class InMemoryDispatchStore implements DispatchStore {
         error,
         failedAt: this.now(),
       });
+      this.setStatus(otherVersionIds, 'DROPPED');
     });
   }
 
-  markConfirmed(transactionId: string): Promise<void> {
+  markConfirmed(transactionId: string, otherVersionIds: readonly string[] = []): Promise<void> {
     return this.settle(() => {
       const transaction = this.requireTransaction(transactionId);
       this.transactions.set(transactionId, {
         ...transaction,
         status: 'CONFIRMED',
         confirmedAt: this.now(),
+        error: null,
       });
+      this.setStatus(otherVersionIds, 'DROPPED');
     });
   }
 
-  reopenTransaction(transactionId: string): Promise<void> {
+  reopenTransactions(
+    transactionIds: readonly string[],
+    droppedVersionIds: readonly string[],
+  ): Promise<void> {
     return this.settle(() => {
-      const transaction = this.requireTransaction(transactionId);
-      this.transactions.set(transactionId, {
-        ...transaction,
-        status: 'PENDING',
-        confirmedAt: null,
-      });
+      for (const id of transactionIds) {
+        this.transactions.set(id, {
+          ...this.requireTransaction(id),
+          status: 'PENDING',
+          error: null,
+          confirmedAt: null,
+          failedAt: null,
+        });
+      }
+      this.setStatus(droppedVersionIds, 'REPLACED');
     });
   }
 
@@ -1458,4 +1533,15 @@ export class InMemoryDispatchStore implements DispatchStore {
 
 function effectsKey(chain: Chain, hash: string): string {
   return `${chain}\u0000${hash}`;
+}
+
+function uncheckedBefore(transaction: Transaction, since: Date | undefined): boolean {
+  return !since || transaction.lastCheckedAt === null || transaction.lastCheckedAt < since;
+}
+
+/** Never-checked first, then the longest unchecked; a tie goes to the older `since`. */
+function leastRecentlyChecked(since: (transaction: Transaction) => Date | null) {
+  return (a: Transaction, b: Transaction): number =>
+    (a.lastCheckedAt?.getTime() ?? 0) - (b.lastCheckedAt?.getTime() ?? 0) ||
+    (since(a)?.getTime() ?? 0) - (since(b)?.getTime() ?? 0);
 }

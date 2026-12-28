@@ -31,6 +31,7 @@ export const NAV: readonly NavSection[] = [
     title: 'Guides',
     pages: [
       { source: 'docs/guides/send-payments.md', slug: 'guides/send-payments' },
+      { source: 'docs/guides/signed-payments.md', slug: 'guides/signed-payments' },
       { source: 'docs/guides/assets.md', slug: 'guides/assets' },
       { source: 'docs/guides/call-a-contract.md', slug: 'guides/call-a-contract' },
       { source: 'docs/guides/register-a-contract.md', slug: 'guides/register-a-contract' },

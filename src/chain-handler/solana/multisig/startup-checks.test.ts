@@ -76,8 +76,31 @@ async function failureOf(o: Overrides): Promise<MultisigStartupError> {
 }
 
 describe('runMultisigStartupChecks', () => {
-  it('starts on a valid setup and returns no warnings', async () => {
-    expect(await runMultisigStartupChecks(deps())).toEqual({ warnings: [] });
+  it('starts on a valid setup and returns no warnings, and what the Signer pins', async () => {
+    expect(await runMultisigStartupChecks(deps())).toEqual({
+      warnings: [],
+      signerPins: { address: MEMBER, curve: 'ed25519', allowedMultisig: fixture.multisig },
+    });
+  });
+
+  it('refuses the allowance when the Signer would not sign for it (ADR-0069)', async () => {
+    const error = await failureOf({ config: { allowance: true } });
+    expect(error.failures).toEqual([
+      expect.objectContaining({ check: 'signer allows the allowance' }),
+    ]);
+    expect(error.message).toMatch(/set policy.allowSpendingLimit to true/);
+
+    const pins = {
+      address: MEMBER,
+      curve: 'ed25519' as const,
+      allowedMultisig: fixture.multisig,
+      allowSpendingLimit: true as const,
+    };
+    expect(
+      await runMultisigStartupChecks(
+        deps({ config: { allowance: true }, signer: { kind: 'pins', pins } }),
+      ),
+    ).toEqual({ warnings: [], signerPins: pins });
   });
 
   it('leaves the pin check to the worker in the API, which has no Signer (ADR-0059)', async () => {

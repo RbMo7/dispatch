@@ -192,7 +192,7 @@ describe('Funding Check for a Multisig Sender (ADR-0043, ADR-0054)', () => {
   it('fails every Call when the cost cannot be estimated', async () => {
     const { coordinator, fund, dispatch, errors, approval } = setup();
     approval.estimateImpl = () =>
-      Promise.resolve(err({ code: 'RPC_UNAVAILABLE', message: 'down' }));
+      Promise.resolve(err({ code: 'CHAIN_REJECTED', message: 'no such account' }));
     fund(VAULT, 'USDC', '100');
     const d = await dispatch([pay(1, 'USDC', '100')]);
 

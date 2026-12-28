@@ -88,9 +88,45 @@ describe('resolveSolanaMultisigConfig', () => {
       vaultAddress: VAULT,
       approvalDeadlineMs: DEFAULT_APPROVAL_DEADLINE_MS,
       approvalRewatchWindowMs: DEFAULT_APPROVAL_REWATCH_WINDOW_MS,
+      allowance: false,
+      spendingLimits: [],
     });
     expect(DEFAULT_APPROVAL_DEADLINE_MS).toBe(259_200_000);
     expect(DEFAULT_APPROVAL_REWATCH_WINDOW_MS).toBe(30 * 24 * 60 * 60 * 1000);
+  });
+
+  it('takes the spending limits to use by address, only with the allowance on (ADR-0069)', () => {
+    const [a, b] = [VAULT, MEMBER];
+    const limits = (spendingLimits: string, allowance = 'true') =>
+      resolveSolanaMultisigConfig({ ...multisig, allowance, spendingLimits })?.spendingLimits;
+    expect(limits('')).toEqual([]);
+    expect(limits(` ${a}, ${b},${a}`)).toEqual([a, b]);
+    expect(() => limits('nope')).toThrow(/not a base58 Solana address: nope/);
+    expect(() => limits(a, '')).toThrow(
+      /SOLANA_MULTISIG_SPENDING_LIMITS is set while the allowance is off/,
+    );
+    expect(() => resolveSolanaMultisigConfig({ ...single, spendingLimits: a })).toThrow(
+      /SOLANA_MULTISIG_SPENDING_LIMITS set while/,
+    );
+  });
+
+  it('has the allowance off unless it is "true" (ADR-0069)', () => {
+    const allowance = (value?: string) =>
+      resolveSolanaMultisigConfig({
+        ...multisig,
+        ...(value === undefined ? {} : { allowance: value }),
+      })?.allowance;
+    expect(allowance()).toBe(false);
+    expect(allowance('')).toBe(false);
+    expect(allowance('false')).toBe(false);
+    expect(allowance('true')).toBe(true);
+    expect(() => allowance('yes')).toThrow(
+      /SOLANA_MULTISIG_ALLOWANCE must be "true" or "false", got "yes"/,
+    );
+    expect(() => resolveSolanaMultisigConfig({ ...single, allowance: 'true' })).toThrow(
+      /SOLANA_MULTISIG_ALLOWANCE set while/,
+    );
+    expect(resolveSolanaMultisigConfig({ ...single, allowance: 'false' })).toBeUndefined();
   });
 
   it('accepts a Sender address that is the vault, and overrides for both durations', () => {

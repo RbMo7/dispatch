@@ -12,6 +12,8 @@
  */
 export class NonceCounter {
   private nextNonce: number;
+  /** Nonces below `nextNonce` that nothing uses, each a gap the chain will wait at. Handed out before a new one. */
+  private readonly gaps = new Set<number>();
 
   constructor(initialNonce: number) {
     this.nextNonce = initialNonce;
@@ -19,12 +21,16 @@ export class NonceCounter {
 
   /** The only way anything may assign a nonce — never a direct read of the counter. */
   assignNext(): number {
-    return this.nextNonce++;
+    if (this.gaps.size === 0) return this.nextNonce++;
+    const lowest = Math.min(...this.gaps);
+    this.gaps.delete(lowest);
+    return lowest;
   }
 
   /** issue 02: corrects the counter after it's found to have drifted (a nonce-mismatch-shaped broadcast failure, or a fresh process resuming an existing Sender). */
   resyncTo(latestFromChain: number): void {
     this.nextNonce = latestFromChain;
+    this.gaps.clear();
   }
 
   /**
@@ -36,21 +42,32 @@ export class NonceCounter {
    */
   advanceTo(confirmedFromChain: number): void {
     this.nextNonce = Math.max(this.nextNonce, confirmedFromChain);
+    this.forgetGapsBelow(confirmedFromChain);
+  }
+
+  /** The chain has used every nonce below `confirmedFromChain`, by whoever's hand: none of them is a gap any more. */
+  forgetGapsBelow(confirmedFromChain: number): void {
+    for (const gap of this.gaps) if (gap < confirmedFromChain) this.gaps.delete(gap);
   }
 
   /**
-   * #24: hands back a nonce whose send definitively never reached the
-   * chain, so no gap forms at it. Only the most recently assigned nonce can
-   * come back — if a later one is already out, reusing this one would put
-   * two transactions at different Calls' mercy — and returns whether it did.
+   * #24: hands back a nonce nothing on the chain uses, because its send
+   * definitively never arrived or the network dropped it. The next
+   * transaction takes it, even when later ones are already out: they are
+   * waiting for exactly that. Returns whether this counter had assigned it.
    */
   release(nonce: number): boolean {
-    if (nonce !== this.nextNonce - 1) return false;
-    this.nextNonce = nonce;
+    if (nonce >= this.nextNonce) return false;
+    this.gaps.add(nonce);
+    while (this.gaps.delete(this.nextNonce - 1)) this.nextNonce--;
     return true;
   }
 
-  /** The next value `assignNext` would hand out — read-only inspection, never itself an assignment. */
+  isGap(nonce: number): boolean {
+    return this.gaps.has(nonce);
+  }
+
+  /** The first nonce above every one assigned: what `assignNext` hands out once no gap is left. Read-only. */
   peek(): number {
     return this.nextNonce;
   }

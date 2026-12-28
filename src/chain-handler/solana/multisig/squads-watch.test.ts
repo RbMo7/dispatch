@@ -735,10 +735,16 @@ describe('SquadsApproval.prepareExecution', () => {
       .add(...tx.instructions.map(decodeInstruction))
       .compileMessage()
       .serialize();
-    expect(checkMultisigMessage(GM.toBase58(), GMEMBER.toBase58(), message)).toEqual({ ok: true });
+    expect(
+      checkMultisigMessage({ allowedMultisig: GM.toBase58() }, GMEMBER.toBase58(), message),
+    ).toEqual({ ok: true });
     // And the Signer would refuse it for another multisig or another fee payer.
-    expect(checkMultisigMessage(key(3).toBase58(), GMEMBER.toBase58(), message).ok).toBe(false);
-    expect(checkMultisigMessage(GM.toBase58(), key(3).toBase58(), message).ok).toBe(false);
+    expect(
+      checkMultisigMessage({ allowedMultisig: key(3).toBase58() }, GMEMBER.toBase58(), message).ok,
+    ).toBe(false);
+    expect(
+      checkMultisigMessage({ allowedMultisig: GM.toBase58() }, key(3).toBase58(), message).ok,
+    ).toBe(false);
   });
 
   it('the Solana handler signs it as the member, unchanged, over its own fresh blockhash', async () => {
@@ -761,7 +767,9 @@ describe('SquadsApproval.prepareExecution', () => {
     expect(tx.message.staticAccountKeys[0]!.toBase58()).toBe(MEMBER.publicKey.toBase58());
     // The policy accepts exactly what the Signer was asked to sign.
     const asked = Buffer.from(signer.requests.at(-1)!.unsignedTransaction, 'base64');
-    expect(checkMultisigMessage(GM.toBase58(), MEMBER.publicKey.toBase58(), asked)).toEqual({
+    expect(
+      checkMultisigMessage({ allowedMultisig: GM.toBase58() }, MEMBER.publicKey.toBase58(), asked),
+    ).toEqual({
       ok: true,
     });
     // And the handler's hash is the signature the engine tracks.
@@ -918,7 +926,7 @@ describe('SquadsApproval.closeProposal', () => {
     expect(Buffer.from(instruction.data).toString('hex')).toBe(golden.closeData);
     expect(
       checkMultisigMessage(
-        MULTISIG.toBase58(),
+        { allowedMultisig: MULTISIG.toBase58() },
         MEMBER.publicKey.toBase58(),
         tx.message.serialize(),
       ),

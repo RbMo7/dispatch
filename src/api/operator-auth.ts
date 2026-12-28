@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+
 import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import type { OperatorActionKind, OperatorActor, TokenKind } from '../domain/operator-action.js';
@@ -6,7 +8,17 @@ import { err, ok, type Result } from '../domain/result.js';
 /** ADR-0022 and ADR-0057: `operator` is null when OPERATOR_TOKEN is unset. */
 export type ApiTokens = { auth: string; operator: string | null };
 
+/** The token this repository's examples used until 2026-12. Anyone can read it, so no engine accepts it. */
+export const PUBLISHED_AUTH_TOKEN = 'dev-secret';
+
+/** Throws, so the API refuses to start, for a token anyone could guess or read. */
 export function parseApiTokens(auth: string, operator: string | undefined): ApiTokens {
+  if (auth.trim() === '' || auth === PUBLISHED_AUTH_TOKEN) {
+    throw new Error(
+      `AUTH_TOKEN is ${auth.trim() === '' ? 'not set' : `"${PUBLISHED_AUTH_TOKEN}", which is published in this repository`}: ` +
+        'set it to a random value, such as the output of `openssl rand -hex 32`, or run `pnpm dispatch init`',
+    );
+  }
   if (operator === undefined) return { auth, operator: null };
   if (operator.length === 0) {
     throw new Error('OPERATOR_TOKEN is set but empty: give it a value, or unset it');
@@ -18,10 +30,16 @@ export function parseApiTokens(auth: string, operator: string | undefined): ApiT
 }
 
 export function tokenKindOf(request: FastifyRequest, tokens: ApiTokens): TokenKind | null {
-  const header = request.headers.authorization;
-  if (tokens.operator !== null && header === `Bearer ${tokens.operator}`) return 'operator';
-  if (header === `Bearer ${tokens.auth}`) return 'auth';
+  const header = request.headers.authorization ?? '';
+  if (tokens.operator !== null && isBearer(header, tokens.operator)) return 'operator';
+  if (isBearer(header, tokens.auth)) return 'auth';
   return null;
+}
+
+/** Compares in constant time, so the answer's timing tells a caller nothing about the token. */
+function isBearer(header: string, token: string): boolean {
+  const digest = (text: string) => createHash('sha256').update(text).digest();
+  return timingSafeEqual(digest(header), digest(`Bearer ${token}`));
 }
 
 /** The token kind of a request that already passed `requireToken` or `requireOperator`. */

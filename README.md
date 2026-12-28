@@ -32,7 +32,7 @@ Across both, every transaction is written down before it is sent, so a crash, a 
 
 Not built yet: webhooks (callers poll today, ADR-0023), Ethereum L1 as its own chain (ADR-0035), a Sender Pool of several sending wallets (ADR-0016), and Solana durable nonces (ADR-0007, #44).
 
-**Before mainnet:** follow [`docs/self-hosting/signer.md`](./docs/self-hosting/signer.md), the Signer runbook, and clear [`docs/self-hosting/mainnet.md`](./docs/self-hosting/mainnet.md). The Signer, `signer/`, picks a key backend per address from its config (`SIGNER_CONFIG`), enforces a per-address policy, and audits every request as a JSON line on stdout. Its production backends are `privy` (Privy server wallets) and `aws-kms`, for both chains; `keyfile` reads raw keys from a file and is for development only ([`signer/README.md`](./signer/README.md)). Compose runs it with the dev keys (`signer/signer.config.dev.json`) and a dev bearer token shared with the engine (`SIGNER_AUTH_TOKEN`); replace the keys, the config and the token in any real deployment. The KMS backend has not yet been run against real KMS (#61), and neither chain has been run on mainnet yet.
+**Before mainnet:** follow [`docs/self-hosting/signer.md`](./docs/self-hosting/signer.md), the Signer runbook, and clear [`docs/self-hosting/mainnet.md`](./docs/self-hosting/mainnet.md). The Signer, `signer/`, picks a key backend per address from its config (`SIGNER_CONFIG`), enforces a per-address policy, and audits every request as a JSON line on stdout. Its production backends are `privy` (Privy server wallets) and `aws-kms`, for both chains; `keyfile` reads raw keys from a file and is for development only ([`signer/README.md`](./signer/README.md)). Without `pnpm dispatch init`, Compose runs it with the dev keys (`signer/signer.config.dev.json`); replace the keys and the config in any real deployment. It shares a bearer token with the worker (`SIGNER_AUTH_TOKEN`) and refuses to start without one. The KMS backend has not yet been run against real KMS (#61), and neither chain has been run on mainnet yet.
 
 ## Running it
 
@@ -41,12 +41,12 @@ It has three processes, sharing one Postgres (ADR-0009): the **API** (`src/index
 With Docker:
 
 ```sh
-cp .env.example .env    # set AUTH_TOKEN, ENABLED_CHAINS, each chain's RPC URL and Sender address
+cp .env.example .env    # set AUTH_TOKEN and SIGNER_AUTH_TOKEN (openssl rand -hex 32), ENABLED_CHAINS, each chain's RPC URL and Sender address
 docker compose up -d postgres && pnpm install && pnpm db:migrate   # migrations run from the host
 docker compose up
 ```
 
-Compose passes `.env` to the API and worker containers; the database and Signer addresses are wired by Compose itself.
+Compose passes `.env` to the API and worker containers; the database and Signer addresses are wired by Compose itself. Postgres and the Signer are published on `127.0.0.1` only. Set `POSTGRES_PASSWORD` before Postgres first starts, and put it in `DATABASE_URL` too.
 
 Or locally (Node 22, pnpm):
 
@@ -55,7 +55,7 @@ docker compose up -d postgres
 pnpm install
 pnpm db:migrate
 pnpm --dir signer install
-SIGNER_AUTH_TOKEN=dev-only-signer-token pnpm --dir signer dev   # the dev keys; set the same token in .env
+SIGNER_AUTH_TOKEN=<the one in .env> pnpm --dir signer dev   # the dev keys
 pnpm dev:api        # in one terminal
 pnpm dev:worker     # in another
 ```
@@ -71,7 +71,7 @@ Configuration is environment variables, documented in [`docs/self-hosting/config
 - whether the Sender is a plain wallet, a Squads multisig or a Safe,
 - the database (Compose's Postgres by default).
 
-It writes `signer/local/signer.config.json` (a default policy per key, and the pin for a Multisig Sender) and `.env`. Both are mode 0600, the old file is backed up first, and every `.env` line init does not set is kept. It generates `AUTH_TOKEN`, `OPERATOR_TOKEN` and `SIGNER_AUTH_TOKEN` into `.env` and never prints them. If you say yes to starting the services, it starts Postgres and the Signer with Docker Compose, applies migrations, starts the API and the worker, and waits for each. It ends by running `doctor` and listing each address to fund, with a faucet link on test networks.
+It writes `signer/local/signer.config.json` (a default policy per key, and the pin for a Multisig Sender) and `.env`. Both are mode 0600, the old file is backed up first, and every `.env` line init does not set is kept. It generates `AUTH_TOKEN`, `OPERATOR_TOKEN` and `SIGNER_AUTH_TOKEN` into `.env`, and `POSTGRES_PASSWORD` when Compose's Postgres does not exist yet, and never prints them. If you say yes to starting the services, it starts Postgres and the Signer with Docker Compose, applies migrations, starts the API and the worker, and waits for each. It ends by running `doctor` and listing each address to fund, with a faucet link on test networks.
 
 ```sh
 pnpm install && pnpm dispatch init
@@ -94,7 +94,7 @@ It exits 0 when nothing failed, 1 when a check failed (so a deploy can stop on i
 
 ## Console
 
-`web/` holds the operator console, the docs site and the landing page ([`web/README.md`](./web/README.md)). Build it with `pnpm --dir web install && pnpm --dir web build`, and the API serves the console at `/console` and the docs at `/docs`, redirecting `/` to the console. Without a build the API serves only the API. The console's pages are not built yet; `/console/_primitives` shows the design system they will use.
+`web/` holds the operator console, the docs site and the landing page ([`web/README.md`](./web/README.md)). Build it with `pnpm --dir web install && pnpm --dir web build`, and the API serves the console at `/console` and the docs at `/docs`, redirecting `/` to the console. Without a build the API serves only the API. `/console/_primitives` shows its design system.
 
 ## Demos
 

@@ -29,7 +29,7 @@ import type { DispatchError } from '../../domain/errors.js';
 import type { KnownAsset } from '../../domain/known-asset.js';
 import { err, ok, type Result } from '../../domain/result.js';
 import { logger as defaultLogger } from '../../logger.js';
-import { SignerClient } from '../../signer/client.js';
+import { SignerClient, type PaymentListUse } from '../../signer/client.js';
 import type {
   ApprovalCapability,
   Balance,
@@ -43,13 +43,9 @@ import type {
 import { deriveAssociatedTokenAddress } from './account-resolution.js';
 import { solanaEffectsFrom } from './effects.js';
 import { extractMessage, isBlockhashExpiryMessage, mapSolanaFailure } from './error-mapping.js';
-import { tokenAccountRent } from './token-account-rent.js';
+import { missingTokenAccountRent } from './token-account-rent.js';
 import { validateGenericCall } from './contract-call.js';
-import {
-  createdTokenAccount,
-  isNativeTransferCall,
-  toTransactionInstructions,
-} from './instruction-codec.js';
+import { isNativeTransferCall, toTransactionInstructions } from './instruction-codec.js';
 import { NATIVE_ASSET_SYMBOL } from './known-tokens.js';
 import { payoutRefusal } from './token-reads.js';
 import {
@@ -104,8 +100,6 @@ const MAX_BUNDLE_SIZE = 8;
 const MAX_COMPUTE_UNITS = 1_400_000;
 /** The base fee per signature; every transaction the engine builds has exactly one (the Sender's). */
 const LAMPORTS_PER_SIGNATURE = 5_000;
-/** `getMultipleAccountsInfo`'s per-call cap. */
-const MAX_ACCOUNTS_PER_LOOKUP = 100;
 /** Headroom over simulated usage (#37): real execution can differ slightly from the simulation, and running out fails the transaction. */
 const COMPUTE_UNIT_MARGIN = 1.1;
 /** ComputeBudget's SetComputeUnitLimit and SetComputeUnitPrice instruction discriminators. */
@@ -199,6 +193,14 @@ function allSignaturesVerify(tx: VersionedTransaction): boolean {
  * first seen, plus the validity window).
  */
 type ExpiryRecord = { lastValidBlockHeight: number };
+
+/**
+ * How many blocks of expiry records a handler keeps, about two days: well past
+ * the re-watch of an abandoned transaction, the last thing to read one.
+ */
+const EXPIRY_RECORD_BLOCKS = 432_000;
+/** How many bundles' signatures `sign` remembers. A bundle's Calls are signed one after another, so only the newest matter. */
+const SIGNED_BUNDLES_KEPT = 1_000;
 
 /** A durable-nonce transaction (AdvanceNonceAccount first) never expires: its "blockhash" is the nonce value. */
 function usesDurableNonce(tx: VersionedTransaction): boolean {
@@ -606,6 +608,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
   async sign(
     prepared: PreparedTransaction,
     senderAddress: string,
+    paymentLists?: readonly PaymentListUse[],
   ): Promise<Result<SignedTransaction, DispatchError>> {
     const encoded = decodeUnsignedTransaction(prepared.unsignedTransaction);
     if (encoded.feePayer !== senderAddress) {
@@ -621,8 +624,13 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
     const promise = this.signInstructions(
       new PublicKey(senderAddress),
       encoded.instructions.map(decodeInstruction),
+      paymentLists,
     );
     this.signByChunk.set(encoded.chunkNonce, promise);
+    if (this.signByChunk.size > SIGNED_BUNDLES_KEPT) {
+      const [oldest] = this.signByChunk.keys();
+      this.signByChunk.delete(oldest!);
+    }
 
     const result = await promise;
     if (!result.ok) this.signByChunk.delete(encoded.chunkNonce); // don't permanently cache a failure — a later legitimate retry should get a fresh attempt
@@ -633,6 +641,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
   private async signInstructions(
     feePayer: PublicKey,
     instructions: TransactionInstruction[],
+    paymentLists: readonly PaymentListUse[] | undefined,
   ): Promise<Result<SignedTransaction, DispatchError>> {
     const senderAddress = feePayer.toBase58();
     const log = this.logger.child({ senderAddress });
@@ -681,6 +690,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       curve: 'ed25519',
       address: senderAddress,
       unsignedTransaction: message.toString('base64'),
+      ...(paymentLists ? { paymentLists } : {}),
     });
     if (!signResult.ok) {
       log.warn({ error: signResult.error }, 'signer request failed');
@@ -698,7 +708,7 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
     }
 
     const hash = bs58.encode(signatureBytes);
-    this.expiryByHash.set(hash, { lastValidBlockHeight });
+    this.rememberExpiry(hash, { lastValidBlockHeight });
     log.debug({ hash }, 'signed transaction');
 
     return ok(
@@ -939,8 +949,18 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       lastValidBlockHeight:
         (await this.connection.getBlockHeight('confirmed')) + BLOCKHASH_VALIDITY_BLOCKS,
     };
-    this.expiryByHash.set(hash, record);
+    this.rememberExpiry(hash, record);
     return record;
+  }
+
+  /** Records arrive in about the order of their heights, so the ones to forget are at the front. */
+  private rememberExpiry(hash: string, record: ExpiryRecord): void {
+    this.expiryByHash.set(hash, record);
+    const oldestKept = record.lastValidBlockHeight - EXPIRY_RECORD_BLOCKS;
+    for (const [known, { lastValidBlockHeight }] of this.expiryByHash) {
+      if (lastValidBlockHeight >= oldestKept) break;
+      this.expiryByHash.delete(known);
+    }
   }
 
   /** ADR-0042: at worker start, re-learns an expiry bound for every in-flight transaction, so `getStatus` can still prove expiry after a restart. */
@@ -1053,36 +1073,8 @@ export class SolanaChainHandler implements ChainHandler<'solana'> {
       1_000_000n;
     let lamports = transactions * (BigInt(LAMPORTS_PER_SIGNATURE) + priorityFee);
 
-    const created = new Map<string, { mint: string; tokenProgram: string }>();
-    for (const call of calls) {
-      const account = createdTokenAccount(call);
-      if (account) created.set(account.account, account);
-    }
     try {
-      const keys = [...created.keys()];
-      const rentByMint = new Map<string, bigint>();
-      for (let i = 0; i < keys.length; i += MAX_ACCOUNTS_PER_LOOKUP) {
-        const batch = keys.slice(i, i + MAX_ACCOUNTS_PER_LOOKUP);
-        const infos = await this.connection.getMultipleAccountsInfo(
-          batch.map((k) => new PublicKey(k)),
-        );
-        for (const [j, info] of infos.entries()) {
-          if (info) continue; // already exists: nothing to create
-          const { mint, tokenProgram } = created.get(batch[j]!)!;
-          let rent = rentByMint.get(mint);
-          if (rent === undefined) {
-            rent = BigInt(
-              await tokenAccountRent(
-                this.connection,
-                new PublicKey(mint),
-                new PublicKey(tokenProgram),
-              ),
-            );
-            rentByMint.set(mint, rent);
-          }
-          lamports += rent;
-        }
-      }
+      lamports += await missingTokenAccountRent(this.connection, calls);
     } catch (cause) {
       return err({
         code: 'RPC_UNAVAILABLE',

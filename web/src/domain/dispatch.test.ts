@@ -184,6 +184,13 @@ describe('the status the console shows for a Dispatch (#188)', () => {
     });
   });
 
+  it('says the chain already has a payment, not that it may still land', () => {
+    expect(shownStatus(row({ abandoned: { code: 'ALREADY_SENT' } }))).toEqual({
+      status: 'abandoned',
+      note: 'The chain already has a transaction for it',
+    });
+  });
+
   it('keeps Failed for a row with no abandoned block', () => {
     expect(shownStatus(row({}))).toEqual({ status: 'failed', note: null });
   });

@@ -211,6 +211,13 @@
       "when": 1793583422740,
       "tag": "0029_known_contracts",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1798033929364,
+      "tag": "0030_signed_payments",
+      "breakpoints": true
     }
   ]
 }

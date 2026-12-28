@@ -575,6 +575,8 @@ function managedFlow(
   // #188: every item abandoned is not a failure. The engine stopped waiting, and what it sent may still land.
   const allAbandoned = !open && t('abandoned') === total;
   const timedOut = allAbandoned && items[0]?.error?.code === 'APPROVAL_TIMEOUT';
+  // Nothing to wait for here: the engine sent none of them, because the chain already has them.
+  const alreadySent = allAbandoned && items.every((i) => i.error?.code === 'ALREADY_SENT');
   const abandoned = items.filter(
     (i) => i.status === 'abandoned' && i.error?.code !== 'APPROVAL_TIMEOUT',
   );
@@ -583,8 +585,9 @@ function managedFlow(
     stages.push(
       stage('branch-failed', `Abandoned, ${n(abandoned.length)}`, {
         ...(at && { at: clock.time(at) }),
-        detail:
-          'No answer from the chain before the timeout. These may still land, so check before sending them again.',
+        detail: abandoned.every((i) => i.error?.code === 'ALREADY_SENT')
+          ? EACH_ALREADY_SENT
+          : 'No answer from the chain before the timeout. These may still land, so check before sending them again.',
         links: [{ label: 'Show in Items', items: 'abandoned' }],
       }),
     );
@@ -627,7 +630,12 @@ function managedFlow(
       ...(outcomeKind === 'current' && { detail: 'Waiting for a block' }),
       ...(outcomeEnded &&
         failure && {
-          detail: unfunded.length === total ? shortfall : outcomeDetail(failure, chain, errors),
+          detail:
+            unfunded.length === total
+              ? shortfall
+              : alreadySent && total > 1
+                ? EACH_ALREADY_SENT
+                : outcomeDetail(failure, chain, errors),
           links: errorLinks(failure.error, errors),
         }),
       ...(total > 1 &&
@@ -681,7 +689,14 @@ function managedFlow(
       ),
     );
   } else if (allAbandoned) {
-    stages.push(stoppedWaiting(detail, network, sent));
+    stages.push(
+      alreadySent
+        ? stage('end-stopped', 'Already sent', {
+            detail:
+              'The engine sent no other transaction. Look up the one the chain has before sending the payment again, or it may happen twice.',
+          })
+        : stoppedWaiting(detail, network, sent),
+    );
   } else {
     stages.push(
       stage('end-failed', 'No transaction landed', {
@@ -713,7 +728,11 @@ function managedFlow(
     line = `${n(confirmed)} of ${n(total)} confirmed`;
   } else if (allAbandoned) {
     const at = position(stages, (s) => s.kind === 'stopped');
-    line = timedOut ? `Deadline passed at ${at}, Proposal still open` : `Stopped waiting at ${at}`;
+    line = timedOut
+      ? `Deadline passed at ${at}, Proposal still open`
+      : alreadySent
+        ? `Stopped at ${at}, already sent`
+        : `Stopped waiting at ${at}`;
   } else {
     // A timed-out Proposal beside a failed item stops the line at its own stage.
     line = `Failed at ${position(stages, (s) => s.kind === 'failed' || s.kind === 'stopped')}`;
@@ -748,6 +767,9 @@ function stoppedWaiting(detail: ManagedDetail, network: Network, sent: StageHash
     ...(sent.length > 0 && sent.length <= LISTED_HASHES && { hashes: sent }),
   });
 }
+
+const EACH_ALREADY_SENT =
+  'The chain already has a transaction for each of these. Look them up before sending them again.';
 
 /** A finished Dispatch lists every hash it sent, up to this many; past it, the first and Items. */
 const LISTED_HASHES = 10;
@@ -824,7 +846,7 @@ function fundingShortfall(unfunded: readonly Item[], ctx: ErrorContext): Text {
 }
 
 function outcomeDetail(item: Item, chain: Chain, ctx: ErrorContext): Text {
-  if (item.status === 'abandoned') {
+  if (item.status === 'abandoned' && item.error?.code !== 'ALREADY_SENT') {
     return item.error?.code === 'APPROVAL_TIMEOUT'
       ? 'Nobody approved it in time.'
       : 'No answer from the chain before the timeout. It may still land, so check before sending it again.';

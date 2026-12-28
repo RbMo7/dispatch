@@ -7,7 +7,7 @@
   "private": true,
   "packageManager": "pnpm@10.18.1",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "SIGNER_CONFIG=signer.config.dev.json SIGNER_KEYFILE=keys.dev.json tsx watch src/index.ts",

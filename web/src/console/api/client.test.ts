@@ -150,6 +150,7 @@ describe('the API client', () => {
                 address: '8xQyR1sT2uV3wX4yZ5a6B7c8D9e1F2g3H4i5J6k7L8m9',
                 threshold: { error: 'RPC_UNAVAILABLE' },
                 engineKey: '3fJt3SpG7iWcYfo2MnP8b1LaP3eBhzZ57zHBxWSPWoZe',
+                allowance: { error: 'RPC_UNAVAILABLE' },
               },
               balances: [
                 {
@@ -182,6 +183,52 @@ describe('the API client', () => {
     expect(sender!.signerKey).toEqual({ ok: false, error: 'the Signer could not be reached' });
   });
 
+  it("reads what is left of a Multisig Sender's allowance, and whether it is off", async () => {
+    const treasury = (allowance: unknown) => ({
+      chain: 'solana',
+      name: 'treasury',
+      default: false,
+      mode: 'squads',
+      address: 'Gx7kP2mWqR9tVbN4cLs8YdE3fHj6UaZ1oXeK5iMvQ2rv',
+      multisig: { address: 'Msig', threshold: 2, engineKey: 'Member', allowance },
+      balances: [],
+      signerKey: { status: 'not_read_yet' },
+      foreignActivity: null,
+    });
+    const limits = [
+      {
+        asset: 'USDC',
+        decimals: 6,
+        amount: '5000000000',
+        remaining: '1200000000',
+        resetsAt: '2026-11-02T00:00:00.000Z',
+        recipients: ['Ana'],
+      },
+      { asset: 'Mint111', amount: '10', remaining: '10', resetsAt: null, recipients: null },
+    ];
+    const { fetcher } = engine({
+      '/v1/senders': { status: 200, body: { senders: [treasury({ limits }), treasury(null)] } },
+    });
+
+    const [on, off] = await createApiClient('t', () => {}, fetcher).listSenders();
+
+    const usdc = { asset: 'USDC', name: 'USD Coin', decimals: 6 };
+    const unknown = { asset: 'Mint111', name: 'Mint111', decimals: 0, raw: '10' };
+    expect(on!.multisig!.allowance).toEqual({
+      ok: true,
+      value: [
+        {
+          amount: { ...usdc, raw: '5000000000' },
+          remaining: { ...usdc, raw: '1200000000' },
+          resetsAt: new Date('2026-11-02T00:00:00.000Z'),
+          recipients: ['Ana'],
+        },
+        { amount: unknown, remaining: unknown, resetsAt: null, recipients: null },
+      ],
+    });
+    expect(off!.multisig!.allowance).toBeNull();
+  });
+
   it('reads a Signer key the worker has not read yet, and one it has', async () => {
     const base = {
       chain: 'base',
@@ -208,16 +255,31 @@ describe('the API client', () => {
                 readAt: '2026-11-01T09:14:02.511Z',
               },
             },
+            {
+              ...base,
+              signerKey: {
+                address: '0x8b21c7D90e4A1f3b5C6d2E9a07B4f81c3D5e44fe',
+                curve: 'secp256k1',
+                maxFeePerTransaction: '1000000000000000',
+                requireSignedPayments: ['MCowBQYDK2VwAyEA'],
+                readAt: '2026-11-01T09:14:02.511Z',
+              },
+            },
           ],
         },
       },
     });
-    const [unread, read] = await createApiClient('t', () => {}, fetcher).listSenders();
+    const [unread, read, signed] = await createApiClient('t', () => {}, fetcher).listSenders();
     expect(unread!.signerKey).toEqual({ ok: false, error: 'the worker has not read this key yet' });
     expect(read!.signerKey).toMatchObject({
       ok: true,
-      value: { curve: 'secp256k1', readAt: '2026-11-01T09:14:02.511Z' },
+      value: {
+        curve: 'secp256k1',
+        signedPaymentsOnly: false,
+        readAt: '2026-11-01T09:14:02.511Z',
+      },
     });
+    expect(signed!.signerKey).toMatchObject({ ok: true, value: { signedPaymentsOnly: true } });
   });
 
   it('reads the nonces another sender used in a Base Sender, and refuses a range that is not two nonces', async () => {

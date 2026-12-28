@@ -24,6 +24,7 @@ import { err, ok, type Result } from '../../../domain/result.js';
 import { safeTransactionHash, type SafeTransaction } from '../../../signer/safe-transaction.js';
 import type { SignerClient } from '../../../signer/client.js';
 import type {
+  AllowanceCapability,
   ApprovalCapability,
   ApprovalCost,
   BuiltProposal,
@@ -124,6 +125,8 @@ export type SafeApprovalDeps = {
   staleReadRetryDelayMs?: number;
   /** The same registry the Base handler resolves a Payment's asset against; an ERC-20 item must go to one of these. */
   assets: AssetLookup<'base'>;
+  /** ADR-0069: present when the operator turned the allowance on. */
+  allowance?: AllowanceCapability<'base'>;
 };
 
 /**
@@ -143,12 +146,15 @@ export class SafeApproval implements ApprovalCapability<'base'> {
   /** Spike #79: 60 s while awaiting approval is about 43,000 service requests a month, inside a keyed quota; 15 s would not be. */
   readonly watchIntervalMs = 60_000;
 
+  readonly allowance?: AllowanceCapability<'base'>;
+
   private readonly bundleLimit: number;
   /** The highest block any signer read came from: a later read from an older block is a stale node. */
   private highestBlockRead = 0n;
 
   constructor(private readonly deps: SafeApprovalDeps) {
     this.proposerAddress = deps.config.executorAddress;
+    if (deps.allowance) this.allowance = deps.allowance;
     if (
       !Number.isSafeInteger(deps.config.bundleLimit) ||
       deps.config.bundleLimit < 1 ||
@@ -161,7 +167,7 @@ export class SafeApproval implements ApprovalCapability<'base'> {
 
   planBundles(calls: CallForChain<'base'>[]): Result<number[][], DispatchError> {
     for (const call of calls) {
-      const item = this.classify(call);
+      const item = classifyTransfer(call, this.deps.assets);
       if (!item.ok) return item;
     }
     const bundles: number[][] = [];
@@ -193,7 +199,7 @@ export class SafeApproval implements ApprovalCapability<'base'> {
 
     const items: BundleItem[] = [];
     for (const call of input.calls) {
-      const item = this.classify(call);
+      const item = classifyTransfer(call, this.deps.assets);
       if (!item.ok) return item;
       items.push(item.value);
     }
@@ -587,7 +593,7 @@ export class SafeApproval implements ApprovalCapability<'base'> {
     }
     const items: BundleItem[] = [];
     for (const call of calls) {
-      const item = this.classify(call);
+      const item = classifyTransfer(call, this.deps.assets);
       if (!item.ok) return item;
       items.push(item.value);
     }
@@ -723,56 +729,59 @@ export class SafeApproval implements ApprovalCapability<'base'> {
     }
     return ok({ state, service, signers });
   }
+}
 
-  /**
-   * A Call that can go inside a MultiSendCallOnly bundle: a native transfer,
-   * or an ERC-20 `transfer` of a known token. Everything else is refused,
-   * like the Base handler refuses what it cannot encode: a raw contract call
-   * has no asset the `expected` totals or the Funding Check could count.
-   */
-  private classify(call: EvmCall): Result<BundleItem, DispatchError> {
-    const valid = validateEvmCall(call);
-    if (!valid.ok) return valid;
-    const to = getAddress(call.to);
-    const value = BigInt(call.value);
-    const data = call.data.toLowerCase() as Hex;
+/**
+ * A Call that can go inside a MultiSendCallOnly bundle: a native transfer,
+ * or an ERC-20 `transfer` of a known token. Everything else is refused,
+ * like the Base handler refuses what it cannot encode: a raw contract call
+ * has no asset the `expected` totals or the Funding Check could count.
+ */
+export function classifyTransfer(
+  call: EvmCall,
+  assets: AssetLookup<'base'>,
+): Result<BundleItem, DispatchError> {
+  const valid = validateEvmCall(call);
+  if (!valid.ok) return valid;
+  const to = getAddress(call.to);
+  const value = BigInt(call.value);
+  const data = call.data.toLowerCase() as Hex;
 
-    if (data === '0x') {
-      return ok({ to, value, data, asset: NATIVE_ASSET_SYMBOL, recipient: to, amount: value });
-    }
-
-    const known = this.deps.assets.byAddress(to);
-    const token = known?.kind === 'erc20' ? known : undefined;
-    const refuse = (why: string): Result<BundleItem, DispatchError> =>
-      err({
-        code: 'CHAIN_REJECTED',
-        message: `a Safe proposal can only hold native transfers and known-token ERC-20 transfers: ${why}`,
-        chainDetail: { to: call.to },
-      });
-    if (token === undefined) return refuse(`${call.to} is not a configured token`);
-    if (value !== 0n) return refuse('a token transfer must carry no ETH value');
-
-    let recipient: Address;
-    let amount: bigint;
-    try {
-      const decoded = decodeFunctionData({ abi: ERC20_ABI, data });
-      if (decoded.functionName !== 'transfer') return refuse('the call is not an ERC-20 transfer');
-      [recipient, amount] = decoded.args;
-      // Whole-call check: decoding ignores trailing bytes, the encoding must not have any.
-      if (
-        encodeFunctionData({
-          abi: ERC20_ABI,
-          functionName: 'transfer',
-          args: [recipient, amount],
-        }) !== data
-      ) {
-        return refuse('the transfer data is not canonical');
-      }
-    } catch {
-      return refuse('the call is not an ERC-20 transfer');
-    }
-    return ok({ to, value: 0n, data, asset: token.symbol, recipient, amount });
+  if (data === '0x') {
+    return ok({ to, value, data, asset: NATIVE_ASSET_SYMBOL, recipient: to, amount: value });
   }
+
+  const known = assets.byAddress(to);
+  const token = known?.kind === 'erc20' ? known : undefined;
+  const refuse = (why: string): Result<BundleItem, DispatchError> =>
+    err({
+      code: 'CHAIN_REJECTED',
+      message: `a Safe proposal can only hold native transfers and known-token ERC-20 transfers: ${why}`,
+      chainDetail: { to: call.to },
+    });
+  if (token === undefined) return refuse(`${call.to} is not a configured token`);
+  if (value !== 0n) return refuse('a token transfer must carry no ETH value');
+
+  let recipient: Address;
+  let amount: bigint;
+  try {
+    const decoded = decodeFunctionData({ abi: ERC20_ABI, data });
+    if (decoded.functionName !== 'transfer') return refuse('the call is not an ERC-20 transfer');
+    [recipient, amount] = decoded.args;
+    // Whole-call check: decoding ignores trailing bytes, the encoding must not have any.
+    if (
+      encodeFunctionData({
+        abi: ERC20_ABI,
+        functionName: 'transfer',
+        args: [recipient, amount],
+      }) !== data
+    ) {
+      return refuse('the transfer data is not canonical');
+    }
+  } catch {
+    return refuse('the call is not an ERC-20 transfer');
+  }
+  return ok({ to, value: 0n, data, asset: token.symbol, recipient, amount });
 }
 
 /** `multiSend(bytes)` calldata: each item `operation(uint8) | to(address) | value(uint256) | dataLength(uint256) | data`. */

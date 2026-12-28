@@ -68,25 +68,36 @@ export type ExecutionCostClient = Pick<PublicClient, 'getBlock' | 'readContract'
  * `safe`: the L2 fee cap times the gas limit (what the node requires at
  * inclusion) plus the doubled L1 data fee of the serialized transaction.
  */
-export async function estimateExecutionCost(
+export function estimateExecutionCost(
   client: ExecutionCostClient,
   input: { safe: Address; chainId: number; calldata: Hex; items: number; signatures: number },
+): Promise<bigint> {
+  return estimateTransactionCost(client, {
+    to: input.safe,
+    chainId: input.chainId,
+    calldata: input.calldata,
+    gas: withGasMargin(estimateExecutionGas(input.items, input.signatures)),
+  });
+}
+
+/** The same for any one transaction of the executor's, given its gas limit. */
+export async function estimateTransactionCost(
+  client: ExecutionCostClient,
+  input: { to: Address; chainId: number; calldata: Hex; gas: bigint },
 ): Promise<bigint> {
   const block = await client.getBlock();
   if (block.baseFeePerGas === null) {
     throw new Error('latest Base block has no baseFeePerGas — pre-EIP-1559 RPC response?');
   }
   const { maxFeePerGas, maxPriorityFeePerGas } = estimateFeeFields(block.baseFeePerGas);
-  const gas = withGasMargin(estimateExecutionGas(input.items, input.signatures));
-
   const serialized = serializeTransaction({
     type: 'eip1559',
     chainId: input.chainId,
     nonce: 0xffffff,
-    to: input.safe,
+    to: input.to,
     value: 0n,
     data: input.calldata,
-    gas,
+    gas: input.gas,
     maxFeePerGas,
     maxPriorityFeePerGas,
   });
@@ -96,7 +107,7 @@ export async function estimateExecutionCost(
     functionName: 'getL1Fee',
     args: [serialized],
   });
-  return gas * maxFeePerGas + l1Fee * L1_FEE_MULTIPLIER;
+  return input.gas * maxFeePerGas + l1Fee * L1_FEE_MULTIPLIER;
 }
 
 /** The calldata of an `execTransaction` for a Safe transaction, with the given packed signatures. */

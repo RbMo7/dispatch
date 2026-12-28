@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 import { PublicKey } from '@solana/web3.js';
@@ -16,7 +16,17 @@ const SEED_MARKER = 'seed-marker-never-in-a-response';
 const evm = privateKeyToAccount(toHex(randomBytes(32)));
 const plainEvm = privateKeyToAccount(toHex(randomBytes(32)));
 const solana = new PublicKey(randomBytes(32)).toBase58();
+const withAllowance = new PublicKey(randomBytes(32)).toBase58();
+const recipient = new PublicKey(randomBytes(32)).toBase58();
 const multisig = new PublicKey(randomBytes(32)).toBase58();
+const paysFromLists = new PublicKey(randomBytes(32)).toBase58();
+const buysFromSellers = privateKeyToAccount(toHex(randomBytes(32))).address;
+const newListKey = () =>
+  generateKeyPairSync('ed25519')
+    .publicKey.export({ format: 'der', type: 'spki' })
+    .toString('base64');
+const listKey = newListKey();
+const sellerKeys = [newListKey(), newListKey()].sort();
 const safe = privateKeyToAccount(toHex(randomBytes(32))).address;
 
 /** A backend that must never be asked to sign: reading a policy is not a signature. */
@@ -49,6 +59,32 @@ const keyring: Keyring = new Map(
         backend: 'keyfile',
         keyRef: SEED_MARKER,
         policy: { allowedMultisig: multisig },
+      },
+      [withAllowance]: {
+        curve: 'ed25519',
+        backend: 'keyfile',
+        keyRef: SEED_MARKER,
+        policy: {
+          allowedMultisig: multisig,
+          allowSpendingLimit: true,
+          allowedRecipients: [recipient],
+        },
+      },
+      [paysFromLists]: {
+        curve: 'ed25519',
+        backend: 'keyfile',
+        keyRef: SEED_MARKER,
+        policy: { requireSignedPayments: [listKey], maxFeePerTransaction: '10000' },
+      },
+      [buysFromSellers]: {
+        curve: 'secp256k1',
+        backend: 'keyfile',
+        keyRef: SEED_MARKER,
+        policy: {
+          requireSignedPayments: [listKey],
+          maxFeePerTransaction: '10000',
+          allowSignedSellers: [...sellerKeys].reverse(),
+        },
       },
     }).values(),
   ].map((entry) => [lookupKey(entry.curve, entry.address), { entry, backend }]),
@@ -107,6 +143,35 @@ describe('GET /keys/{address}/policy (ADR-0055)', () => {
       address: solana,
       curve: 'ed25519',
       allowedMultisig: multisig,
+    });
+  });
+
+  it('says when a key may pay from a spending limit, and to whom (ADR-0069)', async () => {
+    expect(await (await read(withAllowance)).json()).toEqual({
+      address: withAllowance,
+      curve: 'ed25519',
+      allowedMultisig: multisig,
+      allowSpendingLimit: true,
+      allowedRecipients: [recipient],
+    });
+  });
+
+  it('says whose signature a payment list needs, and the fee cap (ADR-0070)', async () => {
+    expect(await (await read(paysFromLists)).json()).toEqual({
+      address: paysFromLists,
+      curve: 'ed25519',
+      maxFeePerTransaction: '10000',
+      requireSignedPayments: [listKey],
+    });
+  });
+
+  it('says whose signature a seller list needs, in one order (ADR-0071)', async () => {
+    expect(await (await read(buysFromSellers)).json()).toEqual({
+      address: buysFromSellers,
+      curve: 'secp256k1',
+      maxFeePerTransaction: '10000',
+      requireSignedPayments: [listKey],
+      allowSignedSellers: sellerKeys,
     });
   });
 

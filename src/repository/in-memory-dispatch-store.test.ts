@@ -9,14 +9,17 @@ import { InMemoryDispatchStore } from './in-memory-dispatch-store.js';
 import { runProposalStoreConformanceSuite } from './proposal-store-conformance.js';
 import { runListConformanceSuite } from './list-conformance.js';
 import { runSetupCheckConformanceSuite } from './setup-check-conformance.js';
+import { runSignedPaymentsConformanceSuite } from './signed-payments-conformance.js';
 import { runSignerKeyConformanceSuite } from './signer-key-conformance.js';
 import { runEffectsConformanceSuite } from './effects-conformance.js';
 import { runTimelineConformanceSuite } from './timeline-conformance.js';
+import { runVersionsConformanceSuite } from './versions-conformance.js';
 import { runFlagRuleConformanceSuite } from './flag-rule-conformance.js';
 import { runForeignNonceConformanceSuite } from './foreign-nonce-conformance.js';
 import { runKnownAssetConformanceSuite } from './known-asset-conformance.js';
 import { runKnownContractConformanceSuite } from './known-contract-conformance.js';
 import { runRejectedRequestConformanceSuite } from './rejected-request-conformance.js';
+import { replaceOne } from './test-support/replace-one.js';
 
 const solanaCall: SolanaCall = { programId: 'prog', accounts: [], data: 'ZGF0YQ==' };
 const solanaItem: DispatchItem<'solana'> = { call: solanaCall, payment: null };
@@ -34,6 +37,7 @@ describe('InMemoryDispatchStore', () => {
   runProposalStoreConformanceSuite(() => new InMemoryDispatchStore());
   runListConformanceSuite(() => new InMemoryDispatchStore());
   runTimelineConformanceSuite(() => new InMemoryDispatchStore());
+  runVersionsConformanceSuite(() => new InMemoryDispatchStore());
   runEffectsConformanceSuite(() => new InMemoryDispatchStore());
   runFlagRuleConformanceSuite(() => new InMemoryDispatchStore());
   runKnownAssetConformanceSuite(() => new InMemoryDispatchStore());
@@ -41,6 +45,7 @@ describe('InMemoryDispatchStore', () => {
   runRejectedRequestConformanceSuite(() => new InMemoryDispatchStore());
   runForeignNonceConformanceSuite(() => new InMemoryDispatchStore());
   runSignerKeyConformanceSuite(() => new InMemoryDispatchStore());
+  runSignedPaymentsConformanceSuite(() => new InMemoryDispatchStore());
   runSetupCheckConformanceSuite(() => new InMemoryDispatchStore());
 
   describe('createDispatch', () => {
@@ -223,7 +228,7 @@ describe('InMemoryDispatchStore', () => {
       });
       await store.markConfirmed(transaction.id);
 
-      await store.reopenTransaction(transaction.id);
+      await store.reopenTransactions([transaction.id], []);
 
       const reopened = store.getTransaction(transaction.id);
       expect(reopened?.status).toBe('PENDING');
@@ -489,7 +494,7 @@ describe('InMemoryDispatchStore', () => {
     it('creates a replacement for the same Call and marks the predecessor REPLACED', async () => {
       const original = await createOriginal();
 
-      const replacement = await store.createReplacementTransaction(original.id, {
+      const replacement = await replaceOne(store, original.id, {
         signedBytes: 'YnVtcGVk',
         hash: 'sig-bumped',
       });
@@ -604,12 +609,12 @@ describe('InMemoryDispatchStore', () => {
 
     it('undoReplacement drops a refused replacement and puts its predecessor back to PENDING', async () => {
       const original = await pending(`h-orig-${Math.random()}`);
-      const replacement = await store.createReplacementTransaction(original.id, {
+      const replacement = await replaceOne(store, original.id, {
         signedBytes: 'YnVtcGVk',
         hash: `h-bump-${Math.random()}`,
       });
 
-      await store.undoReplacement(replacement.id);
+      await store.undoReplacements([replacement.id]);
 
       const rows = await store.listTransactions(original.dispatchId);
       expect(rows.find((t) => t.id === original.id)?.status).toBe('PENDING');

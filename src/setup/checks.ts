@@ -3,7 +3,7 @@ import { network, rpcReachable } from './checks/chain.js';
 import { enabledChains, environmentParses, tokens } from './checks/configuration.js';
 import { consoleBuilt } from './checks/console.js';
 import { databaseMigrated, databaseReachable } from './checks/database.js';
-import { multisigAccount, multisigMember } from './checks/multisig.js';
+import { multisigAccount, multisigAllowance, multisigMember } from './checks/multisig.js';
 import { exclusiveSender, feeBalance, tokenBalances } from './checks/sender.js';
 import { signerKeyHeld, signerNotInApi, signerPinned, signerReachable } from './checks/signer.js';
 
@@ -25,5 +25,6 @@ export const CHECKS: readonly Check[] = [
   exclusiveSender,
   multisigAccount,
   multisigMember,
+  multisigAllowance,
   consoleBuilt,
 ];

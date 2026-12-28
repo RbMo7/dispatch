@@ -1,4 +1,7 @@
+import { getAddress } from 'viem';
+
 import type { Balance } from '../chain-handler/chain-handler.js';
+import { narrowRecipients, type AllowanceLimit } from '../domain/allowance.js';
 import type { Chain } from '../domain/chain.js';
 import type { AssetRegistry } from '../asset-registry/asset-registry.js';
 import type { Network } from './network.js';
@@ -45,6 +48,11 @@ export type SenderReads = {
   getSignerKey(chain: Chain, address: string): Promise<SignerKeyRecord | null>;
   /** ADR-0060: the threshold of `multisigAddress`, the Sender's own multisig. */
   readThreshold(chain: Chain, multisigAddress?: string): Promise<Result<number, DispatchError>>;
+  /** ADR-0069: the limits the Approvers of `senderAddress` gave the engine's key now; null when its allowance is off. */
+  readAllowance(
+    chain: Chain,
+    senderAddress: string,
+  ): Promise<Result<AllowanceLimit[], DispatchError> | null>;
   /** ADR-0060: what `senderAddress`'s own Proposals and Calls hold back. */
   listCommitted(
     chain: Chain,
@@ -78,6 +86,20 @@ export type HolderBalances = {
   }[];
 };
 
+/** ADR-0069: one limit within which the engine pays without a Proposal. */
+export type AllowanceLimitView = {
+  asset: string;
+  /** Absent when the asset is not configured. */
+  decimals?: number;
+  /** The whole limit per period, and what is left of it now. */
+  amount: string;
+  remaining: string;
+  /** When it next refills; null for a limit that never does. */
+  resetsAt: string | null;
+  /** Whom it may pay, by the chain's own list and the Signer's; null for anyone. */
+  recipients: string[] | null;
+};
+
 export type SenderView = {
   chain: Chain;
   name?: string;
@@ -89,6 +111,8 @@ export type SenderView = {
     address: string;
     threshold: number | FieldError;
     engineKey: string;
+    /** Null when the allowance is off: then every Dispatch waits for approval. */
+    allowance: { limits: AllowanceLimitView[] } | FieldError | null;
   } | null;
   balances: HolderBalances[];
   /** ADR-0055: what the Signer says the engine's signing key is pinned to, as the worker last read it (ADR-0059). */
@@ -101,6 +125,34 @@ function signerKeyView(record: SignerKeyRecord | null): SenderView['signerKey'] 
   if (!record) return { status: 'not_read_yet' };
   const read = 'pins' in record.read ? record.read.pins : record.read;
   return { ...read, readAt: record.readAt.toISOString() };
+}
+
+function allowanceView(
+  { chain, assets }: SenderConfig,
+  read: Result<AllowanceLimit[], DispatchError> | null,
+  signerKey: SignerKeyRecord | null,
+): { limits: AllowanceLimitView[] } | FieldError | null {
+  if (!read) return null;
+  if (!read.ok) return { error: read.error.code };
+  // The API never calls the Signer (ADR-0059): its list is the one the worker last read.
+  const pins = signerKey && 'pins' in signerKey.read ? signerKey.read.pins : undefined;
+  const bySigner =
+    pins?.allowedRecipients?.map((address) => (chain === 'base' ? getAddress(address) : address)) ??
+    null;
+  return {
+    limits: read.value.map((limit) => {
+      const decimals = assets.decimalsOf(chain, limit.asset);
+      const recipients = narrowRecipients(limit.recipients, bySigner);
+      return {
+        asset: limit.asset,
+        ...(decimals === undefined ? {} : { decimals }),
+        amount: limit.amount,
+        remaining: limit.remaining,
+        resetsAt: limit.resetsAt?.toISOString() ?? null,
+        recipients: recipients && [...recipients],
+      };
+    }),
+  };
 }
 
 export async function readSender(config: SenderConfig, reads: SenderReads): Promise<SenderView> {
@@ -138,7 +190,7 @@ export async function readSender(config: SenderConfig, reads: SenderReads): Prom
   const assets = config.assets.payableSymbols(chain);
   const signingKey = approval?.engineKey ?? config.address;
   const foreignSince = new Date(reads.now().getTime() - FOREIGN_ACTIVITY_WINDOW_MS);
-  const [balances, signerKey, threshold, foreign] = await Promise.all([
+  const [balances, signerKey, threshold, foreign, allowance] = await Promise.all([
     Promise.all(
       approval
         ? [
@@ -155,6 +207,7 @@ export async function readSender(config: SenderConfig, reads: SenderReads): Prom
     reads.getSignerKey(chain, signingKey),
     approval ? reads.readThreshold(chain, approval.multisigAddress) : undefined,
     reads.foreignActivity(chain, config.address as SenderAddress, foreignSince),
+    approval ? reads.readAllowance(chain, config.address) : null,
   ]);
 
   return {
@@ -170,6 +223,7 @@ export async function readSender(config: SenderConfig, reads: SenderReads): Prom
             address: approval.multisigAddress,
             threshold: threshold.ok ? threshold.value : { error: threshold.error.code },
             engineKey: approval.engineKey,
+            allowance: allowanceView(config, allowance, signerKey),
           }
         : null,
     balances,

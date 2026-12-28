@@ -1,6 +1,8 @@
 import type { Logger } from 'pino';
 
 import type {
+  AllowanceCapability,
+  ApprovalCapability,
   Balance,
   BundleSlotStatus,
   ChainHandler,
@@ -18,9 +20,12 @@ import { logger as defaultLogger } from '../logger.js';
 import type { AssetAmount } from '../domain/proposal.js';
 import { senderKey, type SenderAddress, type SenderRef } from '../domain/sender.js';
 import type { CommittedHolder, DispatchStore } from '../repository/dispatch-store.js';
+import type { PaymentListUse } from '../signer/client.js';
+import { AllowanceBook } from './allowance-book.js';
 import { ApprovalFlow, DEFAULT_APPROVAL_REWATCH_WINDOW_MS } from './approval-flow.js';
 import type { CoordinatorSender } from './coordinator-sender.js';
 import { decideTakenNonce, type VersionRead } from './taken-nonce.js';
+import { writeDown } from './write-down.js';
 
 export type { CoordinatorSender } from './coordinator-sender.js';
 
@@ -53,10 +58,21 @@ const BUMPING_STOPS_ON: Partial<Record<DispatchErrorCode, string>> = {
   NONCE_ALREADY_USED: 'nonce already used on-chain — some version landed',
   /** ADR-0046: the Signer refused the replacement on purpose; the original may still land. */
   SIGNER_REFUSED: 'the Signer refused the replacement',
+  /** ADR-0070: the chain has a transaction for these payments; the original may well be it. */
+  ALREADY_SENT: 'the Signer says the chain already has a transaction for these payments',
 };
 
 /** #20 (ADR-0041): how long a claim may stay `broadcasting` with unsent items before another tick resumes it. */
 const STALE_CLAIM_MS = 5 * 60 * 1000;
+
+/**
+ * ADR-0072: how long a Dispatch nothing was sent for waits out an outage
+ * before it fails, and the shortest and longest time between tries. In
+ * between, each wait is as long as the outage has lasted so far.
+ */
+const OUTAGE_LIMIT_MS = 60 * 60 * 1000;
+const OUTAGE_RETRY_MIN_MS = 15 * 1000;
+const OUTAGE_RETRY_MAX_MS = 5 * 60 * 1000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,6 +94,33 @@ function isTransientBroadcastFailure(error: DispatchError): boolean {
 
 /** A (Dispatch, callIndex) pointer to one Call — the Funding Check's own grouping unit, and issue 13's bundling grouping unit. */
 type CallRef = { dispatch: Dispatch; callIndex: number };
+
+/** ADR-0070: the signed payment lists these Calls came from, for the Signer to check; undefined when they came from none. */
+function paymentListsOf(refs: readonly CallRef[]): PaymentListUse[] | undefined {
+  const uses = new Map<string, PaymentListUse>();
+  for (const { dispatch, callIndex } of refs) {
+    if (dispatch.signedPayments === null) continue;
+    const use = uses.get(dispatch.id) ?? { list: dispatch.signedPayments, items: [] };
+    use.items.push(callIndex);
+    uses.set(dispatch.id, use);
+  }
+  return uses.size > 0 ? [...uses.values()] : undefined;
+}
+
+/** ADR-0069: a Call to pay from the allowance, and the limit it was planned against. */
+type AllowanceRef = CallRef & { limitId: string };
+
+/** ADR-0069: the limit each of a Dispatch's Calls is paid from, by callIndex, for each Dispatch that skips approval. */
+type AllowanceRoutes = Map<string, string[]>;
+
+/**
+ * The key that signs, pays fees for and owns the nonce of everything `sender`
+ * sends: its own, or for a Multisig Sender the engine's key, since a vault or
+ * Safe never signs (ADR-0049, ADR-0051).
+ */
+function signingAddress(sender: CoordinatorSender): string {
+  return sender.handler.approval?.proposerAddress ?? sender.ref.address;
+}
 
 /** What one Dispatch needs from one payer in one asset (ADR-0068). */
 type FundingRequirement = {
@@ -178,6 +221,8 @@ export class Coordinator {
   private readonly approvalFlow: ApprovalFlow;
   /** #20 review: Dispatches this Coordinator is processing right now — never reclaimed out from under itself. */
   private readonly inFlight = new Set<string>();
+  /** ADR-0072: Dispatches an outage kept from being sent in the batch being processed, and when to try each again. */
+  private readonly postponed = new Map<string, Date>();
   /** #11: one bundle trace per hash per poll tick — cleared at the start of every tick. */
   private bundleStatusCache = new Map<string, Promise<Result<BundleSlotStatus[], DispatchError>>>();
 
@@ -258,8 +303,9 @@ export class Coordinator {
       for (const dispatch of dispatches) this.inFlight.add(dispatch.id);
       try {
         await this.processClaimedDispatches(sender, dispatches);
+        await this.requeuePostponed(dispatches);
       } finally {
-        for (const dispatch of dispatches) this.inFlight.delete(dispatch.id);
+        this.release(dispatches);
       }
     }
     // ADR-0054: Calls left UNPROPOSED (a full slot, an unreachable Signer) are retried every tick.
@@ -292,22 +338,158 @@ export class Coordinator {
     }
   }
 
+  /**
+   * ADR-0072: whether `dispatch`, stopped by `error` before anything of it was
+   * sent, is tried again rather than failed: only an outage (the chain's RPC
+   * or the Signer did not answer), and only for OUTAGE_LIMIT_MS since it was
+   * first claimed. The caller then records nothing for it.
+   */
+  private postpone(dispatch: Dispatch, error: DispatchError): boolean {
+    if (error.code !== 'RPC_UNAVAILABLE' && error.code !== 'SIGNER_UNREACHABLE') return false;
+    const now = this.now().getTime();
+    const waited = now - (dispatch.firstClaimedAt ?? dispatch.createdAt).getTime();
+    if (waited >= OUTAGE_LIMIT_MS) return false;
+    const wait = Math.min(Math.max(waited, OUTAGE_RETRY_MIN_MS), OUTAGE_RETRY_MAX_MS);
+    this.postponed.set(dispatch.id, new Date(now + wait));
+    this.logger.warn(
+      { dispatchId: dispatch.id, chain: dispatch.chain, error, retryInMs: wait },
+      'outage before anything was sent; this dispatch is tried again',
+    );
+    return true;
+  }
+
+  /**
+   * Once every Call of `dispatches` is dealt with: puts the postponed ones
+   * back in the queue. One with a Call already sent stays claimed instead, and
+   * its other Calls resume when the claim goes stale (`reclaimStaleClaims`).
+   */
+  private async requeuePostponed(dispatches: readonly Dispatch[]): Promise<void> {
+    for (const { id } of dispatches) {
+      const retryAt = this.postponed.get(id);
+      if (retryAt) await this.store.requeueUnsent(id, retryAt);
+    }
+  }
+
+  private release(dispatches: readonly Dispatch[]): void {
+    for (const { id } of dispatches) {
+      this.inFlight.delete(id);
+      this.postponed.delete(id);
+    }
+  }
+
   private async processClaimedDispatches(
     sender: CoordinatorSender,
     dispatches: Dispatch[],
   ): Promise<void> {
-    const fundingFailed = await this.runFundingCheck(sender, dispatches);
+    const { failedKeys, routes } = await this.runFundingCheck(sender, dispatches);
 
     const items: CallRef[] = [];
+    const fromAllowance: AllowanceRef[] = [];
     for (const dispatch of dispatches) {
+      const limitIds = routes.get(dispatch.id);
       for (let callIndex = 0; callIndex < dispatch.items.length; callIndex++) {
-        if (!fundingFailed.has(callKey(dispatch.id, callIndex)))
-          items.push({ dispatch, callIndex });
+        if (failedKeys.has(callKey(dispatch.id, callIndex))) continue;
+        const limitId = limitIds?.[callIndex];
+        if (limitId === undefined) items.push({ dispatch, callIndex });
+        else fromAllowance.push({ dispatch, callIndex, limitId });
       }
     }
-    if (items.length === 0) return;
-    if (sender.handler.approval) await this.approvalFlow.admit(sender, items);
-    else await this.processSenderBatch(sender, items);
+    if (items.length > 0) {
+      // Before the allowance payments, which can take a while to confirm: this only writes rows down.
+      if (sender.handler.approval) await this.approvalFlow.admit(sender, items);
+      else await this.processSenderBatch(sender, items);
+    }
+    if (fromAllowance.length > 0) await this.payFromAllowance(sender, fromAllowance);
+  }
+
+  /**
+   * ADR-0069: what is left of `sender`'s allowance, or null when it has none
+   * turned on or its limits cannot be read. Null always means approval: an
+   * unreadable limit is never guessed at, and never fails a payment.
+   * `except` are Transactions about to be replaced, which must not count
+   * against their own replacement.
+   */
+  private async openAllowanceBook(
+    sender: CoordinatorSender,
+    except: ReadonlySet<string> = new Set(),
+  ): Promise<Result<AllowanceBook, DispatchError> | null> {
+    const allowance = sender.handler.approval?.allowance;
+    if (!allowance) return null;
+    const inFlight: Call[] = [];
+    for (const transaction of await this.store.listAllowanceInFlight(sender.ref)) {
+      if (except.has(transaction.id)) continue;
+      const dispatch = await this.store.getDispatch(transaction.dispatchId);
+      const call = dispatch?.items[transaction.callIndex]?.call;
+      if (call) inFlight.push(call);
+    }
+    return AllowanceBook.open(allowance, inFlight);
+  }
+
+  /**
+   * ADR-0070: whether the Signer signs `sender`'s allowance payments only from
+   * a signed list, by what the worker last read of its key. Only saves asking:
+   * the Signer refuses an unlisted one either way, and it goes to approval.
+   */
+  private async paysFromListsOnly(sender: CoordinatorSender): Promise<boolean> {
+    const key = await this.store.getSignerKey(sender.ref.chain, signingAddress(sender));
+    return key !== null && 'pins' in key.read && key.read.pins.requireSignedPayments !== undefined;
+  }
+
+  /**
+   * ADR-0069: pays Calls the allowance covers, as ordinary Transactions
+   * signed by the engine's key, with no Proposal. Each Dispatch is prepared on
+   * its own, so one the chain would refuse never holds up another. Until a
+   * Transaction is written down nothing has been sent, so whatever goes wrong
+   * before that point sends the Calls to approval instead of failing them.
+   */
+  private async payFromAllowance(sender: CoordinatorSender, refs: AllowanceRef[]): Promise<void> {
+    const { handler } = sender;
+    const { chain } = sender.ref;
+    const allowance = handler.approval?.allowance;
+    if (!allowance) throw new Error(`Sender ${sender.ref.address} has no allowance to pay from`);
+
+    const byDispatch = new Map<string, (AllowanceRef & { call: Call })[]>();
+    for (const ref of refs) {
+      const item = ref.dispatch.items[ref.callIndex];
+      if (!item) continue;
+      const validation = await handler.validateCall(item.call);
+      if (!validation.ok) {
+        this.logger.warn(
+          { dispatchId: ref.dispatch.id, callIndex: ref.callIndex, error: validation.error },
+          'call failed validateCall',
+        );
+        await this.store.recordCallFailure({
+          dispatchId: ref.dispatch.id,
+          callIndex: ref.callIndex,
+          chain,
+          error: validation.error,
+        });
+        continue;
+      }
+      const group = byDispatch.get(ref.dispatch.id) ?? [];
+      group.push({ ...ref, call: item.call });
+      byDispatch.set(ref.dispatch.id, group);
+    }
+
+    const chunks: { prepared: PreparedTransaction; members: CallRef[] }[] = [];
+    for (const [dispatchId, group] of byDispatch) {
+      await this.store.touchClaims([dispatchId]);
+      const prepared = await allowance.prepare(
+        group.map(({ call, limitId }) => ({ call, limitId })),
+      );
+      if (prepared.ok) {
+        chunks.push(...chunksOf(prepared.value, group, chain));
+        continue;
+      }
+      this.logger.warn(
+        { dispatchId, chain, sender: sender.ref.address, error: prepared.error },
+        'the allowance could not pay this Dispatch; nothing was sent, so it goes to approval',
+      );
+      await this.approvalFlow.admit(sender, group);
+    }
+    await inPool(chunks, handler.maxConcurrentSends, (chunk) =>
+      this.processChunk(sender, chunk.prepared, chunk.members),
+    );
   }
 
   /**
@@ -348,23 +530,31 @@ export class Coordinator {
 
     // #11 (ADR-0038): a Bulk Dispatch is prepared on its own, with its
     // bulkCall — its chunks must never mix with other requests' items.
+    // ADR-0070: so is a signed payment list, or one the Signer refuses
+    // (expired, say) would fail every Dispatch bundled with it.
+    // ADR-0072: and one tried again after an outage, or a Call the RPC times
+    // out on every time would keep every Dispatch bundled with it waiting.
     // Everything else is prepared together, as before.
     const groups = new Map<string, (CallRef & { call: Call })[]>();
     for (const v of valid) {
-      const key = v.dispatch.bulkCall ? v.dispatch.id : '';
+      const { id, bulkCall, signedPayments } = v.dispatch;
+      const key = bulkCall || signedPayments !== null || isRetry(v.dispatch) ? id : '';
       const group = groups.get(key);
       if (group) group.push(v);
       else groups.set(key, [v]);
     }
-    for (const group of groups.values()) {
-      await this.prepareAndSend(sender, group);
-    }
+    const chunks: { prepared: PreparedTransaction; members: CallRef[] }[] = [];
+    for (const group of groups.values()) chunks.push(...(await this.prepareGroup(sender, group)));
+    await inPool(chunks, handler.maxConcurrentSends, (chunk) =>
+      this.processChunk(sender, chunk.prepared, chunk.members),
+    );
   }
 
-  private async prepareAndSend(
+  /** The transactions that make `valid`'s Calls. None when they cannot be prepared: then each Call is recorded as failed. */
+  private async prepareGroup(
     sender: CoordinatorSender,
     valid: (CallRef & { call: Call })[],
-  ): Promise<void> {
+  ): Promise<{ prepared: PreparedTransaction; members: CallRef[] }[]> {
     const { handler } = sender;
     const { chain, address: senderAddress } = sender.ref;
     const bulkCall = valid[0]?.dispatch.bulkCall;
@@ -377,40 +567,22 @@ export class Coordinator {
         { chain, count: valid.length, error: prepareResult.error },
         'prepare failed for a claimed batch of calls',
       );
-      for (const { dispatch, callIndex } of valid) {
-        await this.store.recordCallFailure({
-          dispatchId: dispatch.id,
-          callIndex,
-          chain,
-          error: prepareResult.error,
-        });
-      }
-      return;
+      await this.failUnsent(valid, chain, prepareResult.error);
+      return [];
     }
+    return chunksOf(prepareResult.value, valid, chain);
+  }
 
-    const chunks = new Map<
-      UnsignedTransaction,
-      { prepared: PreparedTransaction; members: CallRef[] }
-    >();
-    prepareResult.value.forEach((prepared, i) => {
-      const source = valid[i];
-      if (!source) {
-        throw new Error(
-          `prepare() returned a PreparedTransaction at index ${i} with no matching input Call for chain ${chain} — a ChainHandler must return exactly one PreparedTransaction per input Call, in order.`,
-        );
-      }
-      const chunk = chunks.get(prepared.unsignedTransaction);
-      if (chunk) chunk.members.push({ dispatch: source.dispatch, callIndex: source.callIndex });
-      else
-        chunks.set(prepared.unsignedTransaction, {
-          prepared,
-          members: [{ dispatch: source.dispatch, callIndex: source.callIndex }],
-        });
-    });
-
-    await inPool([...chunks.values()], handler.maxConcurrentSends, (chunk) =>
-      this.processChunk(sender, chunk.prepared, chunk.members),
-    );
+  /** Records `error` for Calls that were never sent, except those an outage only postpones. */
+  private async failUnsent(
+    refs: readonly CallRef[],
+    chain: Chain,
+    error: DispatchError,
+  ): Promise<void> {
+    for (const { dispatch, callIndex } of refs) {
+      if (this.postpone(dispatch, error)) continue;
+      await this.store.recordCallFailure({ dispatchId: dispatch.id, callIndex, chain, error });
+    }
   }
 
   /**
@@ -426,22 +598,50 @@ export class Coordinator {
     members: CallRef[],
   ): Promise<void> {
     const { handler } = sender;
-    const { chain, address: senderAddress } = sender.ref;
-    const log = this.logger.child({ chain, sender: senderAddress, bundleSize: members.length });
+    const { chain } = sender.ref;
+    const senderAddress = signingAddress(sender);
+    const log = this.logger.child({
+      chain,
+      sender: sender.ref.address,
+      bundleSize: members.length,
+    });
     // #20 review: a heartbeat — this claim is alive, however slow the batch.
     await this.store.touchClaims([...new Set(members.map(({ dispatch }) => dispatch.id))]);
 
-    const signResult = await handler.sign(prepared, senderAddress);
-    if (!signResult.ok) {
-      log.warn({ stage: 'sign', error: signResult.error }, 'call(s) failed');
+    const signResult = await handler.sign(prepared, senderAddress, paymentListsOf(members));
+    if (!signResult.ok && signResult.error.code === 'SIGNER_NOT_YET') {
+      // ADR-0070: nothing was signed, and an earlier transaction may still pay these. Not written
+      // down, so the claim goes stale and they are asked for again (`reclaimStaleClaims`).
+      log.info({ stage: 'sign', error: signResult.error }, 'not signed yet; asked for again later');
+      return;
+    }
+    if (!signResult.ok && signResult.error.code === 'ALREADY_SENT') {
+      // ADR-0070: the chain has a transaction for these that this database does not, e.g. after a
+      // restored backup. FAILED would tell the caller nobody was paid.
+      log.warn({ stage: 'sign', error: signResult.error }, 'call(s) already sent; abandoned');
       for (const { dispatch, callIndex } of members) {
         await this.store.recordCallFailure({
           dispatchId: dispatch.id,
           callIndex,
           chain,
           error: signResult.error,
+          status: 'ABANDONED',
         });
       }
+      return;
+    }
+    if (!signResult.ok && handler.approval) {
+      // ADR-0069: an allowance payment the Signer would not sign was never sent, so people decide on it instead.
+      log.warn(
+        { stage: 'sign', error: signResult.error },
+        'an allowance payment was not signed; nothing was sent, so its calls go to approval',
+      );
+      await this.approvalFlow.admit(sender, members);
+      return;
+    }
+    if (!signResult.ok) {
+      log.warn({ stage: 'sign', error: signResult.error }, 'call(s) not signed');
+      await this.failUnsent(members, chain, signResult.error);
       return;
     }
 
@@ -452,6 +652,7 @@ export class Coordinator {
     const hashResult = handler.transactionHash(signResult.value);
     if (!hashResult.ok) {
       log.warn({ stage: 'transactionHash', error: hashResult.error }, 'call(s) failed');
+      handler.discard?.(signResult.value);
       for (const { dispatch, callIndex } of members) {
         await this.store.recordCallFailure({
           dispatchId: dispatch.id,
@@ -463,14 +664,16 @@ export class Coordinator {
       return;
     }
     // One atomic write for every member: a crash can never leave a bundle half-recorded.
-    const noted = await this.store.createTransactions(
-      members.map(({ dispatch, callIndex }) => ({
-        dispatchId: dispatch.id,
-        callIndex,
-        chain,
-        signedBytes: signResult.value,
-        hash: hashResult.value,
-      })),
+    const noted = await writeDown(handler, signResult.value, () =>
+      this.store.createTransactions(
+        members.map(({ dispatch, callIndex }) => ({
+          dispatchId: dispatch.id,
+          callIndex,
+          chain,
+          signedBytes: signResult.value,
+          hash: hashResult.value,
+        })),
+      ),
     );
 
     const broadcastResult = await handler.broadcast(signResult.value);
@@ -520,15 +723,21 @@ export class Coordinator {
    * oversized Dispatch never fails the small ones claimed with it (#132).
    *
    * Each balance is read once per batch. A read that fails, or a cost that
-   * cannot be estimated, fails every Dispatch that needs it, since an
+   * cannot be estimated, holds back every Dispatch that needs it, since an
    * unverifiable balance is exactly the "discover it one Call at a time"
-   * outcome this check exists to prevent. Returns which (dispatchId,
-   * callIndex) pairs were failed, so the caller skips them.
+   * outcome this check exists to prevent: an outage postpones it (ADR-0072),
+   * anything else fails it. Returns which (dispatchId, callIndex) pairs were
+   * held back either way, so the caller skips them.
+   *
+   * ADR-0069: for a Multisig Sender with an allowance it also decides, in the
+   * same claim order, which Dispatches the allowance pays. The two belong
+   * together: the route changes what sending costs, and a Dispatch that fails
+   * here must not use up any of the allowance.
    */
   private async runFundingCheck(
     sender: CoordinatorSender,
     dispatches: Dispatch[],
-  ): Promise<Set<string>> {
+  ): Promise<{ failedKeys: Set<string>; routes: AllowanceRoutes }> {
     const { handler } = sender;
     const { chain, address: senderAddress } = sender.ref;
     const approval = handler.approval;
@@ -561,13 +770,32 @@ export class Coordinator {
     /** What the Dispatches admitted so far use, per requirement key. */
     const admitted = new Map<string, bigint>();
 
+    const routes: AllowanceRoutes = new Map();
+    const book = await this.openAllowanceBook(sender);
+    const listsOnly = book !== null && (await this.paysFromListsOnly(sender));
+    if (book && !book.ok) {
+      this.logger.warn(
+        { chain, sender: senderAddress, error: book.error },
+        'the allowance could not be read; this batch goes to approval',
+      );
+    }
+
     for (const dispatch of dispatches) {
       const refs = dispatch.items.map((_item, callIndex) => ({ dispatch, callIndex }));
-      const requirements = await this.fundingRequirements(sender, dispatch);
+      const calls = dispatch.items.map((item) => item.call);
+      const unlisted = listsOnly && dispatch.signedPayments === null;
+      const plan = book?.ok && !unlisted ? book.value.plan(calls) : null;
+      if (plan && !plan.fits) {
+        this.logger.info(
+          { chain, sender: senderAddress, dispatchId: dispatch.id, reason: plan.reason },
+          'dispatch does not fit the allowance; it goes to approval',
+        );
+      }
+      const requirements = await this.fundingRequirements(sender, dispatch, plan?.fits === true);
       if (!requirements.ok) {
         this.logger.warn(
           { chain, sender: senderAddress, dispatchId: dispatch.id, error: requirements.error },
-          'funding check: networkCost failed, failing the dispatch',
+          'funding check: networkCost failed, holding the dispatch back',
         );
         await this.failFundingItems(refs, requirements.error, failedKeys);
         continue;
@@ -585,7 +813,7 @@ export class Coordinator {
         if (!balanceResult.ok) {
           this.logger.warn(
             { chain, sender: senderAddress, asset, error: balanceResult.error },
-            'funding check: getBalance failed, failing the dispatch',
+            'funding check: getBalance failed, holding the dispatch back',
           );
           failure = balanceResult.error;
           break;
@@ -641,9 +869,13 @@ export class Coordinator {
       for (const [key, { required }] of requirements.value) {
         admitted.set(key, (admitted.get(key) ?? 0n) + required);
       }
+      if (book?.ok && plan?.fits) {
+        book.value.take(calls, plan.limitIds);
+        routes.set(dispatch.id, plan.limitIds);
+      }
     }
 
-    return failedKeys;
+    return { failedKeys, routes };
   }
 
   /**
@@ -655,6 +887,8 @@ export class Coordinator {
   private async fundingRequirements(
     sender: CoordinatorSender,
     dispatch: Dispatch,
+    /** ADR-0069: the allowance pays it, so it costs a plain send, not a Proposal and its execution. */
+    fromAllowance: boolean,
   ): Promise<Result<Map<string, FundingRequirement>, DispatchError>> {
     const { handler } = sender;
     const approval = handler.approval;
@@ -676,7 +910,7 @@ export class Coordinator {
     if (approval || handler.networkCost) {
       const calls = dispatch.items.map((item) => item.call);
       const cost = approval
-        ? await approval.estimateApprovalCost(calls, sender.ref.address)
+        ? await estimateMultisigCost(approval, calls, sender.ref.address, fromAllowance)
         : await handler.networkCost?.(calls, sender.ref.address);
       if (cost && !cost.ok) return err(cost.error);
       if (cost) {
@@ -695,7 +929,7 @@ export class Coordinator {
     return ok(requirements);
   }
 
-  /** Records the same failure reason for every (dispatch, callIndex) a Funding Check requirement covers, and marks each skipped in the caller's main processing loop. */
+  /** Records the same failure reason for every (dispatch, callIndex) a Funding Check requirement covers, unless an outage only postpones it, and marks each skipped in the caller's main processing loop. */
   private async failFundingItems(
     items: CallRef[],
     error: DispatchError,
@@ -703,12 +937,7 @@ export class Coordinator {
   ): Promise<void> {
     for (const { dispatch, callIndex } of items) {
       if (failedKeys.has(callKey(dispatch.id, callIndex))) continue; // already failed by another requirement
-      await this.store.recordCallFailure({
-        dispatchId: dispatch.id,
-        callIndex,
-        chain: dispatch.chain,
-        error,
-      });
+      await this.failUnsent([{ dispatch, callIndex }], dispatch.chain, error);
       failedKeys.add(callKey(dispatch.id, callIndex));
     }
   }
@@ -761,13 +990,13 @@ export class Coordinator {
       this.inFlight.add(dispatch.id);
       try {
         if (sender.handler.approval) {
-          // ADR-0054: a multisig Call is never signed as the Sender; it is noted and proposed.
-          await this.approvalFlow.admit(sender, unsent);
+          await this.resumeMultisigCalls(sender, unsent);
         } else {
           await this.processSenderBatch(sender, unsent);
         }
+        await this.requeuePostponed([dispatch]);
       } finally {
-        this.inFlight.delete(dispatch.id);
+        this.release([dispatch]);
       }
     }
 
@@ -785,44 +1014,69 @@ export class Coordinator {
   }
 
   /**
+   * ADR-0054, ADR-0069: a reclaimed Dispatch's unsent Calls, routed again from
+   * what the allowance has left now. The ones that crashed worker did send are
+   * written down, so they are neither here nor paid twice.
+   */
+  private async resumeMultisigCalls(sender: CoordinatorSender, unsent: CallRef[]): Promise<void> {
+    const book = await this.openAllowanceBook(sender);
+    const unlisted =
+      unsent.some(({ dispatch }) => dispatch.signedPayments === null) &&
+      (await this.paysFromListsOnly(sender));
+    const calls = unsent.map(({ dispatch, callIndex }) => dispatch.items[callIndex]!.call);
+    const plan = book?.ok && !unlisted ? book.value.plan(calls) : null;
+    if (plan?.fits) {
+      await this.payFromAllowance(
+        sender,
+        unsent.map((ref, i) => ({ ...ref, limitId: plan.limitIds[i]! })),
+      );
+    } else {
+      await this.approvalFlow.admit(sender, unsent);
+    }
+  }
+
+  /**
    * #20 review (ADR-0041): once, at worker start — hands each Chain
    * Handler that keeps an in-memory nonce counter the signed bytes of every
    * Transaction still in flight on its chain, so a restart never hands out
    * a nonce one of them (possibly written down but never sent) holds.
    */
   async restoreReservations(): Promise<void> {
-    const signedByHandler = new Map<ChainHandler, string[]>();
+    for (const chain of this.enabledChains) {
+      for (const [handler, signed] of await this.inFlightByHandler(chain)) {
+        if (!handler.restoreInFlight) continue;
+        await handler.restoreInFlight(signed);
+        this.logger.info(
+          { chain: handler.chain, restored: signed.length },
+          'restored handler state from in-flight transactions',
+        );
+      }
+    }
+  }
+
+  /** The signed bytes of everything still in flight on `chain`, under the handler that sent each. Every handler of the chain is there. */
+  private async inFlightByHandler(chain: Chain): Promise<Map<ChainHandler, string[]>> {
+    const chainHandler = this.requireChainHandler(chain);
+    const signedByHandler = new Map<ChainHandler, string[]>([[chainHandler, []]]);
     const add = (handler: ChainHandler, signed: string): void => {
       signedByHandler.set(handler, [...(signedByHandler.get(handler) ?? []), signed]);
     };
-    for (const chain of this.enabledChains) {
-      const chainHandler = this.requireChainHandler(chain);
-      signedByHandler.set(chainHandler, signedByHandler.get(chainHandler) ?? []);
-      for (const sender of this.senders.filter((s) => s.ref.chain === chain)) {
-        signedByHandler.set(sender.handler, signedByHandler.get(sender.handler) ?? []);
-      }
-      // ADR-0060: each Sender's handler gets only its own Sender's transactions.
-      for (const transaction of await this.store.listUnsettledTransactions(chain)) {
-        if (transaction.signedBytes)
-          add(await this.handlerFor(transaction), transaction.signedBytes);
-      }
-      // ADR-0054: a propose transaction written down but maybe never sent holds a nonce too.
-      for (const proposal of await this.unsettledProposals(chain)) {
-        const sender = this.senderByKey.get(
-          senderKey({ chain, address: proposal.senderAddress as SenderAddress }),
-        );
-        if (proposal.proposeSignedBytes)
-          add(sender?.handler ?? chainHandler, proposal.proposeSignedBytes);
-      }
+    for (const sender of this.senders.filter((s) => s.ref.chain === chain)) {
+      signedByHandler.set(sender.handler, []);
     }
-    for (const [handler, signed] of signedByHandler) {
-      if (!handler.restoreInFlight) continue;
-      await handler.restoreInFlight(signed);
-      this.logger.info(
-        { chain: handler.chain, restored: signed.length },
-        'restored handler state from in-flight transactions',
+    // ADR-0060: each Sender's handler gets only its own Sender's transactions.
+    for (const transaction of await this.store.listUnsettledTransactions(chain)) {
+      if (transaction.signedBytes) add(await this.handlerFor(transaction), transaction.signedBytes);
+    }
+    // ADR-0054: a propose transaction written down but maybe never sent holds a nonce too.
+    for (const proposal of await this.unsettledProposals(chain)) {
+      const sender = this.senderByKey.get(
+        senderKey({ chain, address: proposal.senderAddress as SenderAddress }),
       );
+      if (proposal.proposeSignedBytes)
+        add(sender?.handler ?? chainHandler, proposal.proposeSignedBytes);
     }
+    return signedByHandler;
   }
 
   /** `chain`'s Proposals that are not yet settled (`noted`, `open` or `executing`). */
@@ -981,28 +1235,46 @@ export class Coordinator {
         ),
       ),
     );
-    await this.detectForeignNonces();
+    await this.watchNonces();
   }
 
-  /**
-   * #172 (ADR-0064): records the nonces each plain Sender's chain shows
-   * another sender used. Never fails the poll: a failed read is tried again
-   * on the next pass.
-   */
-  private async detectForeignNonces(): Promise<void> {
+  /** What each Sender's chain shows about its nonces. Never fails the poll: a failed read is tried again on the next pass. */
+  private async watchNonces(): Promise<void> {
     await Promise.all(
       this.senders.map(async (sender) => {
-        if (!sender.handler.foreignNonces || sender.handler.approval) return;
         const log = this.logger.child({ chain: sender.ref.chain, sender: sender.ref.address });
         try {
-          const found = await sender.handler.foreignNonces();
-          if (found.ok) await this.recordForeignNonces(sender, found.value);
-          else log.debug({ error: found.error }, 'could not check for another sender');
+          await this.detectForeignNonces(sender, log);
+          await this.recoverNonces(sender, log);
         } catch (cause) {
-          log.warn({ err: cause }, 'could not record nonces another sender used');
+          log.warn({ err: cause }, "could not check this Sender's nonces");
         }
       }),
     );
+  }
+
+  /** #172 (ADR-0064): records the nonces a plain Sender's chain shows another sender used. */
+  private async detectForeignNonces(sender: CoordinatorSender, log: Logger): Promise<void> {
+    if (!sender.handler.foreignNonces || sender.handler.approval) return;
+    const found = await sender.handler.foreignNonces();
+    if (found.ok) await this.recordForeignNonces(sender, found.value);
+    else log.debug({ error: found.error }, 'could not check for another sender');
+  }
+
+  /** ADR-0039: takes back the nonces of transactions the network dropped, which every later one waits behind. */
+  private async recoverNonces(sender: CoordinatorSender, log: Logger): Promise<void> {
+    if (!sender.handler.recoverNonces) return;
+    const recovered = await sender.handler.recoverNonces(
+      async () => (await this.inFlightByHandler(sender.ref.chain)).get(sender.handler) ?? [],
+    );
+    if (!recovered.ok) {
+      log.debug({ error: recovered.error }, 'could not check for dropped nonces');
+    } else if (recovered.value.length > 0) {
+      log.warn(
+        { nonces: recovered.value },
+        'the network dropped transactions at these nonces; the next payments use them again',
+      );
+    }
   }
 
   /** Warns once for each run of consecutive nonces not seen before. */
@@ -1032,21 +1304,25 @@ export class Coordinator {
    * not by any state this method itself has to track. A transaction
    * whose abandonedAt has aged out of the bounded window is silently
    * excluded by the store query below and never looked at again — that's
-   * not a bug, it's "stopped watching" finally meaning it.
+   * not a bug, it's "stopped watching" finally meaning it. Checks up to
+   * `limit`, longest unchecked first, and returns whether there may be more:
+   * passing `uncheckedSince` lets the caller page through them all once.
    */
-  async rewatchAbandonedTransactions(limit: number): Promise<void> {
+  async rewatchAbandonedTransactions(limit: number, uncheckedSince?: Date): Promise<boolean> {
     const notAbandonedBefore = new Date(this.now().getTime() - this.abandonedRewatchWindowMs);
     this.bundleStatusCache.clear();
     const abandoned = await this.store.listAbandonedTransactions(
       this.enabledChains,
       limit,
       notAbandonedBefore,
+      uncheckedSince,
     );
     this.logger.debug({ count: abandoned.length, limit }, 'rewatching abandoned transactions');
 
     for (const transaction of abandoned) {
       await this.resolveAbandonedTransaction(transaction);
     }
+    return abandoned.length === limit;
   }
 
   /**
@@ -1060,25 +1336,36 @@ export class Coordinator {
    * Transaction whose `confirmedAt` has aged past its own chain's window is
    * silently excluded from `listRecentlyConfirmedTransactions` below and
    * never looked at again — same "stopped watching, finally meaning it"
-   * discipline as `rewatchAbandonedTransactions`.
+   * discipline as `rewatchAbandonedTransactions`, and pages the same way.
    */
-  async recheckRecentlyConfirmedTransactions(limit: number): Promise<void> {
+  async recheckRecentlyConfirmedTransactions(
+    limit: number,
+    uncheckedSince?: Date,
+  ): Promise<boolean> {
+    let more = false;
     for (const [chain, windowMs] of this.reorgRecheckWindowMs) {
       const notConfirmedBefore = new Date(this.now().getTime() - windowMs);
       const confirmed = await this.store.listRecentlyConfirmedTransactions(
         chain,
         limit,
         notConfirmedBefore,
+        uncheckedSince,
       );
       this.logger.debug(
         { chain, count: confirmed.length, limit },
         'rechecking recently confirmed transactions',
       );
 
+      // A bundle's Transactions are reopened together, so the rest of this page's copies of them are stale.
+      const reopened = new Set<string>();
       for (const transaction of confirmed) {
-        await this.recheckConfirmedTransaction(transaction);
+        if (transaction.hash && reopened.has(transaction.hash)) continue;
+        const gone = await this.recheckConfirmedTransaction(transaction);
+        if (gone && transaction.hash) reopened.add(transaction.hash);
       }
+      more ||= confirmed.length === limit;
     }
+    return more;
   }
 
   /**
@@ -1092,9 +1379,9 @@ export class Coordinator {
    * re-enters the normal poll/abandonment lifecycle rather than being left
    * silently, permanently wrong. A `getStatus` failure (e.g. RPC hiccup)
    * is not evidence of a reorg and leaves the Transaction untouched — the
-   * next cadence tries again.
+   * next cadence tries again. Returns whether it was reopened.
    */
-  private async recheckConfirmedTransaction(transaction: Transaction): Promise<void> {
+  private async recheckConfirmedTransaction(transaction: Transaction): Promise<boolean> {
     if (!transaction.hash) {
       throw new Error(`Transaction ${transaction.id} is CONFIRMED but has no hash.`);
     }
@@ -1104,30 +1391,64 @@ export class Coordinator {
 
     if (!statusResult.ok) {
       log.warn({ error: statusResult.error }, 'reorg recheck: status check failed, leaving as-is');
-      return;
+      return false;
     }
     if (statusResult.value === 'CONFIRMED') {
       log.debug('reorg recheck: still confirmed');
-      return;
+      return false;
     }
     if (statusResult.value === 'FAILED') {
       if (transaction.proposalId) {
         // ADR-0053: a proposal whose execute was reorged out may be executable again, so never FAILED.
         await this.approvalFlow.abandonAfterReorg(transaction);
-        return;
+        return false;
       }
       log.warn('reorg recheck: now reports failed after a reorg — marking failed');
       await this.store.markFailed(transaction.id, {
         code: 'CHAIN_REJECTED',
         message: `${transaction.chain} reported this transaction as failed on reorg re-check`,
       });
-      return;
+      return false;
     }
 
     // statusResult.value === 'PENDING': the receipt this handler once
     // reported is no longer found — a reorg dropped it.
     log.warn('reorg recheck: receipt no longer found — reopening');
-    await this.store.reopenTransaction(transaction.id);
+    await this.reopenAfterReorg(handler, transaction.hash);
+    return true;
+  }
+
+  /**
+   * ADR-0037: a reorg took back the receipt of `hash`, so everything it settled
+   * is open again: every Call of its bundle, failed ones included, and each
+   * Call's other versions at the same nonce, which may land in its place.
+   */
+  private async reopenAfterReorg(handler: ChainHandler, hash: string): Promise<void> {
+    const settled = (await this.store.listTransactionsByHash(hash)).filter(
+      (t) => t.status === 'CONFIRMED' || (t.status === 'FAILED' && t.proposalId === null),
+    );
+    const dropped: string[] = [];
+    const byDispatch = new Map<string, Promise<Transaction[]>>();
+    for (const { dispatchId, callIndex, signedBytes } of settled) {
+      const nonce = signedBytes ? handler.nonceOf?.(signedBytes) : undefined;
+      if (nonce === undefined) continue;
+      const rows = byDispatch.get(dispatchId) ?? this.store.listTransactions(dispatchId);
+      byDispatch.set(dispatchId, rows);
+      for (const other of await rows) {
+        if (
+          other.callIndex === callIndex &&
+          other.status === 'DROPPED' &&
+          other.signedBytes &&
+          handler.nonceOf?.(other.signedBytes) === nonce
+        ) {
+          dropped.push(other.id);
+        }
+      }
+    }
+    await this.store.reopenTransactions(
+      settled.map((t) => t.id),
+      dropped,
+    );
   }
 
   /** Returns whether stuck handling acted on this transaction's hash, or `'expired'` for the caller to resubmit — either way its bundled siblings skip it this tick. */
@@ -1204,11 +1525,7 @@ export class Coordinator {
   ): Promise<'superseded' | 'handled' | 'failed'> {
     const { hash, signedBytes } = this.requireBroadcast(transaction);
     const { handler } = sender;
-    // ADR-0054: a Proposal's execute is signed by the proposer, never the multisig Sender.
-    const senderAddress =
-      transaction.proposalId && handler.approval
-        ? handler.approval.proposerAddress
-        : sender.ref.address;
+    const senderAddress = signingAddress(sender);
     const members = await this.pendingMembersOf(hash);
     const recordAttempts = async (feeBumpAttempts: number) => {
       for (const member of members) await this.store.setFeeBumpAttempts(member.id, feeBumpAttempts);
@@ -1223,7 +1540,9 @@ export class Coordinator {
     };
 
     const prepared = await handler.prepareReplacement!(signedBytes, senderAddress);
-    const signed = prepared.ok ? await handler.sign(prepared.value, senderAddress) : prepared;
+    const signed = prepared.ok
+      ? await handler.sign(prepared.value, senderAddress, await this.paymentListsFor(members))
+      : prepared;
     if (!signed.ok && (await stopBumping(signed.error))) return 'handled';
     const replacementHash = signed.ok ? handler.transactionHash(signed.value) : signed;
     if (!signed.ok || !replacementHash.ok) {
@@ -1236,15 +1555,14 @@ export class Coordinator {
       return 'failed';
     }
 
-    // #20 (ADR-0041): the replacement is written down before it is sent.
-    const replacements: Transaction[] = [];
-    for (const member of members) {
-      replacements.push(
-        await this.store.createReplacementTransaction(member.id, {
-          signedBytes: signed.value,
-          hash: replacementHash.value,
-        }),
-      );
+    // #20 (ADR-0041): the replacement is written down before it is sent, for every member in one step.
+    const replacements = await this.store.replaceTransactions(
+      members.map((m) => m.id),
+      { signedBytes: signed.value, hash: replacementHash.value },
+    );
+    if (!replacements) {
+      log.warn('fee-bump: already replaced or settled elsewhere — nothing sent');
+      return 'superseded';
     }
     const broadcast = await handler.broadcast(signed.value);
     if (broadcast.ok) {
@@ -1265,7 +1583,7 @@ export class Coordinator {
       return 'superseded';
     }
     // Definitely refused: undo it, so the original is the live version again.
-    for (const replacement of replacements) await this.store.undoReplacement(replacement.id);
+    await this.store.undoReplacements(replacements.map((r) => r.id));
     if (await stopBumping(broadcast.error)) return 'handled';
     log.warn(
       { error: broadcast.error, feeBumpAttempts: transaction.feeBumpAttempts + 1 },
@@ -1311,38 +1629,40 @@ export class Coordinator {
     if (refs.length === 0 || !sender) return;
 
     const { handler } = sender;
-    const senderAddress = sender.ref.address;
-    const prepared = await handler.prepare(
-      refs.map((r) => r.call),
-      senderAddress,
-    );
+    const senderAddress = signingAddress(sender);
+    const calls = refs.map((r) => r.call);
+    const prepared = handler.approval
+      ? await this.prepareFromAllowance(sender, calls, new Set(members.map((m) => m.id)))
+      : await handler.prepare(calls, senderAddress);
+    if (!prepared.ok && handler.approval && prepared.error.code === 'RPC_UNAVAILABLE') {
+      // ADR-0069: the original can't land, so nothing is lost by asking the chain again next tick.
+      log.warn(
+        { error: prepared.error },
+        'allowance unreadable — still pending, retried next tick',
+      );
+      return;
+    }
     if (!prepared.ok) {
       log.warn({ error: prepared.error }, 'resubmission prepare failed — failed');
       for (const { member } of refs) await this.store.markFailed(member.id, prepared.error);
       return;
     }
 
-    const chunks = new Map<
-      UnsignedTransaction,
-      { prepared: PreparedTransaction; members: Transaction[] }
-    >();
-    prepared.value.forEach((p, i) => {
-      const member = refs[i]?.member;
-      if (!member)
-        throw new Error(
-          `prepare() returned more PreparedTransactions than Calls for chain ${chain}.`,
-        );
-      const chunk = chunks.get(p.unsignedTransaction);
-      if (chunk) chunk.members.push(member);
-      else chunks.set(p.unsignedTransaction, { prepared: p, members: [member] });
-    });
-
-    for (const chunk of chunks.values()) {
-      const signed = await handler.sign(chunk.prepared, senderAddress);
+    const expired = refs.map((r) => r.member);
+    for (const chunk of chunksOf(prepared.value, expired, chain)) {
+      const signed = await handler.sign(
+        chunk.prepared,
+        senderAddress,
+        await this.paymentListsFor(chunk.members),
+      );
       if (!signed.ok && signed.error.code === 'SIGNER_REFUSED') {
         // ADR-0046: refused on purpose, so retrying cannot help, and the original can never land.
         log.warn({ error: signed.error }, 'resubmission refused by the Signer — failed');
         for (const member of chunk.members) await this.store.markFailed(member.id, signed.error);
+        continue;
+      }
+      if (!signed.ok && signed.error.code === 'ALREADY_SENT') {
+        await this.abandonAlreadySent(chunk.members, signed.error, log);
         continue;
       }
       const newHash = signed.ok ? handler.transactionHash(signed.value) : signed;
@@ -1355,16 +1675,15 @@ export class Coordinator {
         continue;
       }
 
-      // ADR-0041: written down before it is sent.
-      const replacements: Transaction[] = [];
-      for (const member of chunk.members) {
-        replacements.push(
-          await this.store.createReplacementTransaction(member.id, {
-            signedBytes: signed.value,
-            hash: newHash.value,
-          }),
-        );
-        await this.store.markDropped(member.id);
+      // ADR-0041: written down before it is sent. The expired original is dead.
+      const replacements = await this.store.replaceTransactions(
+        chunk.members.map((m) => m.id),
+        { signedBytes: signed.value, hash: newHash.value },
+        {},
+      );
+      if (!replacements) {
+        log.warn('resubmission: already replaced or settled elsewhere — nothing sent');
+        continue;
       }
       const broadcast = await handler.broadcast(signed.value);
       if (broadcast.ok) {
@@ -1379,6 +1698,29 @@ export class Coordinator {
           await this.store.markFailed(replacement.id, broadcast.error);
       }
     }
+  }
+
+  /**
+   * ADR-0069: allowance payments whose transaction expired, built again if the
+   * allowance still covers them. If it no longer does they fail: nothing was
+   * paid, so the caller may send them again and have them approved.
+   */
+  private async prepareFromAllowance(
+    sender: CoordinatorSender,
+    calls: Call[],
+    replacing: ReadonlySet<string>,
+  ): Promise<Result<PreparedTransaction[], DispatchError>> {
+    const book = await this.openAllowanceBook(sender, replacing);
+    if (book && !book.ok) return book;
+    const plan = book?.value.plan(calls);
+    const allowance = sender.handler.approval?.allowance;
+    if (!allowance || !plan?.fits) {
+      return err({
+        code: 'CHAIN_REJECTED',
+        message: `the payment expired unpaid and the allowance no longer covers it (${plan && !plan.fits ? plan.reason : 'the allowance is turned off'}); send it again to have it approved`,
+      });
+    }
+    return allowance.prepare(calls.map((call, i) => ({ call, limitId: plan.limitIds[i]! })));
   }
 
   /** Returns whether the rebroadcast's answer took the transaction out of PENDING (ADR-0064). */
@@ -1459,22 +1801,29 @@ export class Coordinator {
     log: Logger,
   ): Promise<boolean> {
     const { handler } = sender;
-    const senderAddress = sender.ref.address;
+    const senderAddress = signingAddress(sender);
     const [latest] = members;
     if (!latest || !handler.prepareResend) return false;
     const { signedBytes } = this.requireBroadcast(latest);
 
     const reprice = await this.retryPolicyFor(latest);
     const prepared = await handler.prepareResend(signedBytes, senderAddress, { reprice });
-    const signed = prepared.ok ? await handler.sign(prepared.value, senderAddress) : prepared;
+    const signed = prepared.ok
+      ? await handler.sign(prepared.value, senderAddress, await this.paymentListsFor(members))
+      : prepared;
     if (!signed.ok && signed.error.code === 'SIGNER_REFUSED') {
       // ADR-0046: refused on purpose, and the original can never land.
       log.warn({ error: signed.error }, 'resend refused by the Signer — failed');
       for (const member of members) await this.store.markFailed(member.id, signed.error);
       return true;
     }
+    if (!signed.ok && signed.error.code === 'ALREADY_SENT') {
+      await this.abandonAlreadySent(members, signed.error, log);
+      return true;
+    }
     const hash = signed.ok ? handler.transactionHash(signed.value) : signed;
     if (!signed.ok || !hash.ok) {
+      if (signed.ok) handler.discard?.(signed.value);
       // The original can't land, so nothing is lost: the next "nonce too low" tries again.
       log.warn({ error: hash.ok ? undefined : hash.error }, 'resend not signed — still pending');
       return false;
@@ -1482,22 +1831,24 @@ export class Coordinator {
 
     const takenNonce = handler.nonceOf?.(signedBytes);
     const resentNonce = handler.nonceOf?.(signed.value);
-    const replacements: Transaction[] = [];
-    for (const member of members) {
-      const deadVersions = await this.versionsOf(member);
-      replacements.push(
-        await this.store.createReplacementTransaction(member.id, {
-          signedBytes: signed.value,
-          hash: hash.value,
-        }),
-      );
-      await this.store.markDropped(member.id, takenNonceDrop(takenNonce, resentNonce));
-      // Fee-bump versions at the taken nonce can never land either.
-      for (const version of deadVersions) {
-        if (version.id !== member.id) await this.store.markDropped(version.id);
-      }
+    // Fee-bump versions at the taken nonce can never land either.
+    const older = await Promise.all(
+      members.map((m) => this.store.listReplacedVersions(m.dispatchId, m.callIndex)),
+    );
+    const replacements = await writeDown(handler, signed.value, () =>
+      this.store.replaceTransactions(
+        members.map((m) => m.id),
+        { signedBytes: signed.value, hash: hash.value },
+        {
+          reason: takenNonceDrop(takenNonce, resentNonce),
+          olderVersionIds: older.flat().map((version) => version.id),
+        },
+      ),
+    );
+    if (!replacements) {
+      log.warn('resend: already replaced or settled elsewhere — nothing sent');
+      return true;
     }
-    if (takenNonce !== undefined) await this.recordForeignNonces(sender, [takenNonce]);
 
     const broadcast = await handler.broadcast(signed.value);
     if (broadcast.ok) {
@@ -1517,6 +1868,33 @@ export class Coordinator {
         await this.store.markFailed(replacement.id, broadcast.error);
     }
     return true;
+  }
+
+  /**
+   * ADR-0070: the chain has a transaction for these payments, so they are never
+   * sent again, and never FAILED, which would tell the caller nobody was paid.
+   * The error names the transaction, and the re-watch still confirms this one
+   * if it turns out to be the same.
+   */
+  private async abandonAlreadySent(
+    members: readonly Transaction[],
+    error: DispatchError,
+    log: Logger,
+  ): Promise<void> {
+    log.warn({ error }, 'already sent; abandoned instead of sent again');
+    for (const member of members) await this.store.markAbandoned(member.id, error);
+  }
+
+  /** ADR-0070: the signed payment lists the Calls of `members` came from. */
+  private async paymentListsFor(
+    members: readonly Transaction[],
+  ): Promise<PaymentListUse[] | undefined> {
+    const refs: CallRef[] = [];
+    for (const { dispatchId, callIndex } of members) {
+      const dispatch = await this.store.getDispatch(dispatchId);
+      if (dispatch) refs.push({ dispatch, callIndex });
+    }
+    return paymentListsOf(refs);
   }
 
   /** Every still-PENDING Transaction sharing `hash` — several when one bundled broadcast covered several Calls. */
@@ -1547,6 +1925,8 @@ export class Coordinator {
     const log = this.transactionLogger(transaction).child({ rewatch: true });
     const resolved = await this.tryResolveVersions(transaction, log);
     if (resolved === 'expired') {
+      // ADR-0070: another transaction holds this payment, so this one expiring says nothing about it.
+      if (transaction.error?.code === 'ALREADY_SENT') return;
       // ADR-0030: provably never landed. Too late to resubmit an abandoned Call.
       await this.store.markFailed(transaction.id, expiredError(transaction.chain));
       log.info('previously-ABANDONED transaction provably expired');
@@ -1584,33 +1964,29 @@ export class Coordinator {
 
     let latestExpired = false;
     for (const version of versions) {
-      const settled = await this.tryResolveByStatus(version, log);
+      const others = versions.filter((other) => other.id !== version.id).map((other) => other.id);
+      const settled = await this.tryResolveByStatus(version, others, log);
       if (settled === 'expired') {
         if (version.id === transaction.id) latestExpired = true;
         continue;
       }
-      if (!settled) continue;
-      for (const other of versions) {
-        if (other.id !== version.id) await this.store.markDropped(other.id);
-      }
-      return true;
+      if (settled) return true;
     }
     return latestExpired ? 'expired' : false;
   }
 
   /** A Call's live version and every fee-bump version it replaced (ADR-0037): any of them may be the one that lands. */
   private async versionsOf(transaction: Transaction): Promise<Transaction[]> {
-    if (transaction.replacesTransactionId === null) return [transaction];
     return [
       transaction,
-      ...(await this.store.listTransactions(transaction.dispatchId)).filter(
-        (t) => t.callIndex === transaction.callIndex && t.status === 'REPLACED',
-      ),
+      ...(await this.store.listReplacedVersions(transaction.dispatchId, transaction.callIndex)),
     ];
   }
 
+  /** `others` are the Call's other versions, dropped in the same step that settles this one. */
   private async tryResolveByStatus(
     transaction: Transaction,
+    others: string[],
     log: Logger,
   ): Promise<boolean | 'expired'> {
     if (!transaction.hash) {
@@ -1624,11 +2000,15 @@ export class Coordinator {
     if (bundled?.ok && bundled.value.slotStatus.status === 'FAILED') {
       const { slot, slotStatus } = bundled.value;
       log.info({ settledHash: transaction.hash, slot }, 'bundled item failed');
-      await this.store.markFailed(transaction.id, {
-        code: 'CHAIN_REJECTED',
-        message: `${transaction.chain} reported bundled item ${slot} as failed`,
-        chainDetail: { slot, ...(slotStatus.detail as object | undefined) },
-      });
+      await this.store.markFailed(
+        transaction.id,
+        {
+          code: 'CHAIN_REJECTED',
+          message: `${transaction.chain} reported bundled item ${slot} as failed`,
+          chainDetail: { slot, ...(slotStatus.detail as object | undefined) },
+        },
+        others,
+      );
       return true;
     }
     const statusResult = bundled
@@ -1639,7 +2019,7 @@ export class Coordinator {
 
     if (statusResult.ok && statusResult.value === 'CONFIRMED') {
       log.info({ settledHash: transaction.hash }, 'transaction confirmed');
-      await this.store.markConfirmed(transaction.id);
+      await this.store.markConfirmed(transaction.id, others);
       return true;
     }
 
@@ -1655,10 +2035,12 @@ export class Coordinator {
       };
       if (transaction.proposalId) {
         // ADR-0054: a still-approved Proposal is not FAILED while it can still execute.
-        return this.approvalFlow.failExecution(transaction, error);
+        const failed = await this.approvalFlow.failExecution(transaction, error);
+        if (failed) for (const id of others) await this.store.markDropped(id);
+        return failed;
       }
       log.info({ settledHash: transaction.hash, error }, 'transaction failed');
-      await this.store.markFailed(transaction.id, error);
+      await this.store.markFailed(transaction.id, error, others);
       return true;
     }
 
@@ -1894,6 +2276,46 @@ function expiredError(chain: Chain): DispatchError {
     code: 'CHAIN_REJECTED',
     message: `${chain} transaction expired without landing and was not resubmitted`,
   };
+}
+
+/**
+ * Which `sources` share one real transaction, from what `prepare` answered:
+ * byte-identical `unsignedTransaction` values are one broadcast (ADR-0027).
+ */
+function chunksOf<T>(
+  prepared: readonly PreparedTransaction[],
+  sources: readonly T[],
+  chain: Chain,
+): { prepared: PreparedTransaction; members: T[] }[] {
+  const chunks = new Map<UnsignedTransaction, { prepared: PreparedTransaction; members: T[] }>();
+  prepared.forEach((one, i) => {
+    const source = sources[i];
+    if (source === undefined) {
+      throw new Error(
+        `prepare() returned a PreparedTransaction at index ${i} with no matching input Call for chain ${chain} — a ChainHandler must return exactly one PreparedTransaction per input Call, in order.`,
+      );
+    }
+    const chunk = chunks.get(one.unsignedTransaction);
+    if (chunk) chunk.members.push(source);
+    else chunks.set(one.unsignedTransaction, { prepared: one, members: [source] });
+  });
+  return [...chunks.values()];
+}
+
+/** What a Multisig Sender's Calls cost the engine's key: a plain send from the allowance, or a Proposal and its execution. */
+function estimateMultisigCost(
+  approval: ApprovalCapability,
+  calls: Call[],
+  sender: string,
+  fromAllowance: boolean,
+): Promise<Result<Balance, DispatchError>> {
+  const allowance: AllowanceCapability | undefined = fromAllowance ? approval.allowance : undefined;
+  return allowance ? allowance.estimateCost(calls) : approval.estimateApprovalCost(calls, sender);
+}
+
+/** ADR-0072: claimed before, and put back in the queue by an outage. */
+function isRetry({ claimedAt, firstClaimedAt }: Dispatch): boolean {
+  return claimedAt !== null && firstClaimedAt !== null && firstClaimedAt < claimedAt;
 }
 
 function callKey(dispatchId: string, callIndex: number): string {

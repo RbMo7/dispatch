@@ -236,6 +236,8 @@ export interface ManagedDetail {
   retryPolicy?: boolean;
   /** Only on a Bulk Call. */
   bulkCall?: BulkCallSettings | null;
+  /** Only on a Dispatch sent as a signed payment list (ADR-0070). */
+  signedPayments?: { issuedAt: Date; expiresAt: Date } | null;
 }
 
 export interface RelayDetail {
@@ -356,8 +358,9 @@ function abandonedOf(items: readonly Item[]): { abandoned?: Abandoned } {
 /**
  * #188: the status a Dispatch shows. The wire reads `failed` when every item is
  * `abandoned`, but the engine only stopped waiting: a Proposal past its deadline
- * is still open, and a transaction may still land. So it shows as Abandoned,
- * never in the red of a failure, with a note on what is still open.
+ * is still open, and a transaction may still land. Or it sent nothing, because
+ * the chain already has the payment. So it shows as Abandoned, never in the red
+ * of a failure, with a note on what to check.
  */
 export function shownStatus(summary: Pick<DispatchSummary, 'status' | 'abandoned'>): {
   status: Status;
@@ -371,7 +374,9 @@ export function shownStatus(summary: Pick<DispatchSummary, 'status' | 'abandoned
     note:
       summary.abandoned.code === 'APPROVAL_TIMEOUT'
         ? 'Deadline passed, Proposal still open'
-        : 'The engine stopped waiting, it may still land',
+        : summary.abandoned.code === 'ALREADY_SENT'
+          ? 'The chain already has a transaction for it'
+          : 'The engine stopped waiting, it may still land',
   };
 }
 

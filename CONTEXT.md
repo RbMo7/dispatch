@@ -28,7 +28,7 @@ _Avoid_: Transaction (that's the broadcast unit a Call becomes, not the request 
 The convenience shape for a plain asset transfer — `recipient`/`asset`/`amount` — that the API layer translates into a Call (a native transfer or a known token-transfer encoding) before it ever reaches a Chain Handler. Every Payment is a Call; not every Call is a Payment.
 
 **Idempotency Key**:
-A client-supplied string, required on every Dispatch, that makes creating one a create-once operation — resubmitting the same key returns the original Dispatch rather than creating a new one. Scoped globally, not per-tenant (there is no tenant dimension here).
+A client-supplied string, required on every Dispatch, that makes creating one a create-once operation: the same request sent again with its key returns the original Dispatch rather than creating a new one, and a different request with that key is refused (`IDEMPOTENCY_KEY_REUSED`). Scoped globally, not per-tenant (there is no tenant dimension here).
 
 **Funding Check**:
 A pre-flight check the Coordinator runs before forming an Execution Plan for a claimed batch: takes the claimed Dispatches oldest first, keeps a running total per payer and asset, and admits each Dispatch whose needs still fit the real balance (via the Chain Handler's `getBalance`, read once per batch). A Dispatch that does not fit fails whole, every item with a structured `INSUFFICIENT_FUNDS` error naming exactly which asset and how much more is needed, and the check goes on to the next Dispatch, so one oversized Dispatch never fails the others claimed with it (ADR-0068) — never discovered one `Call` at a time. Runs in the Coordinator's claim step, never on the `POST /v1/dispatch` ingest path. Each amount is checked against whoever actually pays it: the Sender, except for a Bulk Call's ERC-20 items, which spend the aggregator's own balance (ADR-0038). What sending costs beyond the payments (fees, and on Solana rent for new token accounts) is added to each Dispatch's native requirement, estimated for that Dispatch's Calls (ADR-0043, ADR-0068).
@@ -59,8 +59,24 @@ One multisig transaction the engine proposes for Approvers to decide on, holding
 _Avoid_: Bundle (a Proposal is the multisig's unit; a bundle is how Calls are grouped into one), Request
 
 **Multisig Sender**:
-A Sender whose address is a multisig wallet, so its Managed Dispatch transactions are only executed once enough Approvers have approved. The engine proposes them and executes them after approval, but never approves. A multisig cannot sign for itself, so the engine acts through its own key, which pays fees and owns the nonce, and which is never an Approver. Opt-in per Sender; a Treasury and a Multisig Sender are independent choices, and either, both or neither may apply to a deployment.
+A Sender whose address is a multisig wallet, so its Managed Dispatch transactions are only executed once enough Approvers have approved. The engine proposes them and executes them after approval, but never approves. A multisig cannot sign for itself, so the engine acts through its own key, which pays fees and owns the nonce, and which is never an Approver. Opt-in per Sender; a Treasury and a Multisig Sender are independent choices, and either, both or neither may apply to a deployment. With an Allowance turned on, a Dispatch that fits it is paid without a Proposal.
 _Avoid_: Approval Sender, Multisig Wallet (ambiguous with a Treasury)
+
+**Allowance**:
+What a Multisig Sender's Approvers let the engine's own key pay without a vote: one or more limits, each an amount of one asset per period, created in the multisig and enforced by the chain. The engine reads it and never sets it. A Dispatch is paid from the Allowance whole, or becomes Proposals whole. Off unless turned on in the engine's settings and in the Signer's policy (ADR-0069).
+_Avoid_: Spending Limit (one limit on the chain, of which an Allowance may have several), Budget, Quota
+
+**Signed Payment List**:
+The Payments a caller's own system asked for, signed with a key neither the engine nor the Signer holds. One list becomes one Managed Dispatch, and its id is the Idempotency Key. A Signer key whose policy requires one pays only what a list says, once per id, so a compromised engine cannot pay anyone else (ADR-0070).
+_Avoid_: Voucher, Intent, Payment File, Authorization
+
+**Purchase**:
+One x402 payment. The Signer signs it, the seller's facilitator sends it, and the engine only tracks it. Never a Dispatch: the engine sends nothing. Built in the Signer only so far (ADR-0071).
+_Avoid_: x402 Dispatch, Order, Authorization
+
+**Signed Seller List**:
+The sellers a caller's own system lets a Sender buy from, each with a cap per payment and in total, signed with a key neither the engine nor the Signer holds. Unlike a Signed Payment List it names who may be paid, not each payment, because the price is only known when the seller answers (ADR-0071).
+_Avoid_: Allowance (a multisig's, on the chain), Budget, Mandate
 
 **Transaction**:
 One broadcastable, chain-native unit with its own hash/signature. Always written down, hash included, *before* it is sent (ADR-0041), so a crash or an ambiguous send can never lose track of one that may land. Its status is `PENDING`, `CONFIRMED`, `FAILED` or `ABANDONED`, or, for a Multisig Sender's Call, `UNPROPOSED` (claimed, in no Proposal yet) or `AWAITING_APPROVAL` (inside a Proposal), which hold no hash until the Proposal is executed (ADR-0054). A fee-bumped Call also has `REPLACED` versions (superseded, still watched) and `DROPPED` ones (another version settled the Call, or the version provably can never land: a Solana Call resubmitted after its blockhash expired, ADR-0042, or a Base Call sent again after another sender took its nonce, ADR-0064). Those two are never a Call's reported status.
@@ -77,7 +93,7 @@ The terminal status for a transaction the engine has stopped actively tracking w
 _Avoid_: FAILED (reserved for a definitive on-chain outcome only), CANCELLED (an operator's action — see **Cancelled**; nothing stopped an abandoned transaction)
 
 **Cancelled**:
-The terminal status of a Dispatch that a client or an operator withdrew before the engine claimed it, so nothing was ever signed, proposed or sent (ADR-0056). Only a Dispatch can be cancelled, never a single item, and never once claimed: a signed transaction cannot be safely unsent, and an open Proposal is the Approvers' to reject.
+The terminal status of a Dispatch that a client or an operator withdrew before the engine claimed it, so nothing was ever signed, proposed or sent (ADR-0056). Only a Dispatch can be cancelled, never a single item, and never once claimed, unless an outage put it back in the queue with nothing sent (ADR-0072): a signed transaction cannot be safely unsent, and an open Proposal is the Approvers' to reject.
 _Avoid_: Abandoned (nobody acted), Failed (the chain refused it), Revoked
 
 **Bulk Call**:

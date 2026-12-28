@@ -63,10 +63,11 @@ curl -s -X POST "$DISPATCH_URL/v1/dispatch" \
 
 That Dispatch was the Quickstart's, already confirmed on chain. The answer's `status` is the stored one, which only ever reads `queued`, `broadcasting` or `cancelled`. For the outcome of each item, call [Get a Dispatch](./openapi.yaml#get-a-dispatch).
 
-The key is the whole match. These rules follow from that:
+These rules apply:
 
 - **Keys are global to the engine.** Derive them from your own records, such as an invoice number or a payroll run id, so two callers never pick the same one by chance.
-- **The body is not compared.** A second request with the same key gets the first Dispatch back, even if its body differs. To send something new, use a new key.
+- **One key is one request.** A different request with a key that is already used is refused with `409` and [`IDEMPOTENCY_KEY_REUSED`](./errors.md#error-codes), and nothing is created. The `message` names the Dispatch the key already created. Read that Dispatch first: if yours is a new payment, send it with a new key.
+- **What counts as different.** The chain, the items and their order, the Bulk Call settings, a signed list's payments, and a Relay Dispatch's signed bytes. `sender` and `retryPolicy` are compared when the request sends them. A signed list you sign again with the same payments is the same request.
 - **A refused request does not use up its key.** A `400` stores nothing, so you can fix the request and send it again with the same key.
 - **A failed or cancelled Dispatch keeps its key.** Sending the key again returns that Dispatch's id and creates nothing. To retry the payments, send them in a new Dispatch with a new key.
 - **Managed and Relay Dispatches keep separate keys.** One key can name one of each.

@@ -29,14 +29,17 @@ import { runProposalStoreConformanceSuite } from './proposal-store-conformance.j
 import { runListConformanceSuite } from './list-conformance.js';
 import { runSetupCheckConformanceSuite } from './setup-check-conformance.js';
 import { runSenderScopeConformanceSuite } from './sender-scope-conformance.js';
+import { runSignedPaymentsConformanceSuite } from './signed-payments-conformance.js';
 import { runSignerKeyConformanceSuite } from './signer-key-conformance.js';
 import { runEffectsConformanceSuite } from './effects-conformance.js';
 import { runTimelineConformanceSuite } from './timeline-conformance.js';
+import { runVersionsConformanceSuite } from './versions-conformance.js';
 import { runFlagRuleConformanceSuite } from './flag-rule-conformance.js';
 import { runForeignNonceConformanceSuite } from './foreign-nonce-conformance.js';
 import { runKnownAssetConformanceSuite } from './known-asset-conformance.js';
 import { runKnownContractConformanceSuite } from './known-contract-conformance.js';
 import { runRejectedRequestConformanceSuite } from './rejected-request-conformance.js';
+import { replaceOne } from './test-support/replace-one.js';
 
 /**
  * ADR-0034: `PostgresDispatchStore` exercised against a real local Postgres
@@ -71,9 +74,11 @@ describe('PostgresDispatchStore (real Postgres)', () => {
   runProposalStoreConformanceSuite(() => new PostgresDispatchStore(db));
   runListConformanceSuite(() => new PostgresDispatchStore(db));
   runTimelineConformanceSuite(() => new PostgresDispatchStore(db));
+  runVersionsConformanceSuite(() => new PostgresDispatchStore(db));
   runEffectsConformanceSuite(() => new PostgresDispatchStore(db));
   runFlagRuleConformanceSuite(() => new PostgresDispatchStore(db));
   runSignerKeyConformanceSuite(() => new PostgresDispatchStore(db));
+  runSignedPaymentsConformanceSuite(() => new PostgresDispatchStore(db));
   runSetupCheckConformanceSuite(() => new PostgresDispatchStore(db));
   runKnownAssetConformanceSuite(() => new PostgresDispatchStore(db));
   runKnownContractConformanceSuite(() => new PostgresDispatchStore(db));
@@ -524,7 +529,7 @@ describe('PostgresDispatchStore (real Postgres)', () => {
       });
       await store.markConfirmed(transaction.id);
 
-      await store.reopenTransaction(transaction.id);
+      await store.reopenTransactions([transaction.id], []);
 
       const [row] = await store.listTransactions(dispatch.id);
       expect(row?.status).toBe('PENDING');
@@ -555,7 +560,7 @@ describe('PostgresDispatchStore (real Postgres)', () => {
       const original = await createOriginal();
 
       const hashBumped = `hash-bumped-${randomUUID()}`;
-      const replacement = await store.createReplacementTransaction(original.id, {
+      const replacement = await replaceOne(store, original.id, {
         signedBytes: 'YnVtcGVk',
         hash: hashBumped,
       });
@@ -670,12 +675,12 @@ describe('PostgresDispatchStore (real Postgres)', () => {
 
     it('undoReplacement drops a refused replacement and puts its predecessor back to PENDING', async () => {
       const original = await pending(`h-orig-${Math.random()}`);
-      const replacement = await store.createReplacementTransaction(original.id, {
+      const replacement = await replaceOne(store, original.id, {
         signedBytes: 'YnVtcGVk',
         hash: `h-bump-${Math.random()}`,
       });
 
-      await store.undoReplacement(replacement.id);
+      await store.undoReplacements([replacement.id]);
 
       const rows = await store.listTransactions(original.dispatchId);
       expect(rows.find((t) => t.id === original.id)?.status).toBe('PENDING');

@@ -1,3 +1,4 @@
+import type { Address } from 'viem';
 import { describe, expect, it } from 'vitest';
 
 import type { PolicyRead } from '../../../signer/client.js';
@@ -29,6 +30,7 @@ const config: BaseSafeConfig = {
   approvalDeadlineMs: 1,
   approvalRewatchWindowMs: 1,
   bundleLimit: 50,
+  allowance: false,
 };
 
 const goodChain: SafeOnChainState = {
@@ -105,8 +107,37 @@ async function failureOf(o: Overrides): Promise<SafeStartupError> {
 }
 
 describe('runSafeStartupChecks', () => {
-  it('starts on a valid setup and returns no warnings', async () => {
-    expect(await runSafeStartupChecks(deps())).toEqual({ warnings: [] });
+  it('starts on a valid setup and returns no warnings, and what the Signer pins', async () => {
+    expect(await runSafeStartupChecks(deps())).toEqual({ warnings: [], signerPins: goodPins });
+  });
+
+  it('refuses the allowance when the Signer would not sign for it (ADR-0069)', async () => {
+    const error = await failureOf({ config: { allowance: true } });
+    expect(error.failures).toEqual([
+      expect.objectContaining({ check: 'signer allows the allowance' }),
+    ]);
+    expect(error.message).toMatch(/set policy.allowSpendingLimit to true/);
+  });
+
+  it("does not warn about Safe's allowance module when the allowance is on, only about others", async () => {
+    const module = '0xaa46724893dedd72658219405185fb0fc91e091c';
+    const other = '0x1111111111111111111111111111111111111111';
+    const run = async (allowance: boolean, modules: Address[]) =>
+      (
+        await runSafeStartupChecks(
+          deps({
+            config: { allowance },
+            chain: { modules },
+            signer: { kind: 'pins', pins: { ...goodPins, allowSpendingLimit: true } },
+          }),
+        )
+      ).warnings;
+
+    expect(await run(true, [module])).toEqual([]);
+    expect(await run(true, [module, other])).toEqual([
+      expect.stringMatching(/^the Safe has 1 module\(s\) enabled \(0x1111/),
+    ]);
+    expect(await run(false, [module])).toEqual([expect.stringMatching(/a module can move funds/)]);
   });
 
   it('leaves the pin check to the worker in the API, which has no Signer (ADR-0059)', async () => {

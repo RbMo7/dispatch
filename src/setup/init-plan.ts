@@ -2,9 +2,10 @@ import path from 'node:path';
 import { isAddress } from 'viem';
 
 import { parsePublicKey } from '../chain-handler/solana/multisig/multisig-config.js';
+import { PUBLISHED_AUTH_TOKEN } from '../api/operator-auth.js';
 import { configFrom, type Env } from '../config.js';
 import type { Chain } from '../domain/chain.js';
-import { DEV_AUTH_TOKEN, MIN_TOKEN_LENGTH } from './checks/configuration.js';
+import { MIN_TOKEN_LENGTH } from './checks/configuration.js';
 import type { SenderName } from '../domain/sender.js';
 import { senderLabel, type Settings } from './settings.js';
 
@@ -35,7 +36,7 @@ export type ChainChoice = {
   sender: SenderShape;
 };
 
-export type Database = { kind: 'compose' } | { kind: 'url'; url: string };
+export type Database = { kind: 'compose'; password: string } | { kind: 'url'; url: string };
 
 /** A key the Signer holds, once known: a new local key after `keys new`, any other as given. */
 export type HeldKey = { address: string; backend: Backend; keyRef: string };
@@ -73,7 +74,8 @@ export const FAUCETS: Record<Chain, string> = {
   base: 'https://docs.base.org/base-chain/tools/network-faucets',
 };
 
-export const COMPOSE_DATABASE_URL = 'postgres://dispatch:dispatch@localhost:5432/dispatch';
+/** The password docker-compose.yml gives Compose's Postgres when .env sets no POSTGRES_PASSWORD. */
+export const DEFAULT_POSTGRES_PASSWORD = 'dispatch';
 /** Where Compose's signer container sees `signer/local/`. */
 export const CONTAINER_SIGNER_CONFIG = '/app/local/signer.config.json';
 /** The senders file init writes: under `config/`, which Compose mounts into the api and worker at `/app/config`, their working directory being `/app`. */
@@ -99,7 +101,7 @@ export function sameAddress(a: string, b: string): boolean {
   return a === b || (a.startsWith('0x') && a.toLowerCase() === b.toLowerCase());
 }
 
-/** The engine variables one chain's choice sets. An empty value clears what another Sender shape left behind. */
+/** The engine variables one chain's choice sets. An empty value clears what another Sender shape left behind; the allowance is turned on by hand, never here (ADR-0069). */
 export function chainEnv(choice: ChainChoice, key: HeldKey): Record<string, string> {
   const { sender } = choice;
   if (choice.chain === 'solana') {
@@ -110,6 +112,8 @@ export function chainEnv(choice: ChainChoice, key: HeldKey): Record<string, stri
       SOLANA_SENDER_ADDRESS: squads ? '' : key.address,
       SOLANA_MULTISIG_ADDRESS: squads ? sender.multisig : '',
       SOLANA_MULTISIG_MEMBER_ADDRESS: squads ? key.address : '',
+      SOLANA_MULTISIG_ALLOWANCE: '',
+      SOLANA_MULTISIG_SPENDING_LIMITS: '',
     };
   }
   const safe = sender.kind === 'safe';
@@ -120,6 +124,7 @@ export function chainEnv(choice: ChainChoice, key: HeldKey): Record<string, stri
     BASE_SENDER_ADDRESS: safe ? '' : key.address,
     BASE_SAFE_ADDRESS: safe ? sender.safe : '',
     BASE_SAFE_EXECUTOR_ADDRESS: safe ? key.address : '',
+    BASE_SAFE_ALLOWANCE: '',
   };
 }
 
@@ -132,20 +137,34 @@ export function clearedSenderVariables(chain: Chain): Record<string, string> {
           'SOLANA_SENDER_ADDRESS',
           'SOLANA_MULTISIG_ADDRESS',
           'SOLANA_MULTISIG_MEMBER_ADDRESS',
+          'SOLANA_MULTISIG_ALLOWANCE',
+          'SOLANA_MULTISIG_SPENDING_LIMITS',
         ]
       : [
           'BASE_SENDER_MODE',
           'BASE_SENDER_ADDRESS',
           'BASE_SAFE_ADDRESS',
           'BASE_SAFE_EXECUTOR_ADDRESS',
+          'BASE_SAFE_ALLOWANCE',
         ];
   return Object.fromEntries(names.map((name) => [name, '']));
 }
 
+/** docker-compose.yml puts the password into a URL as it is, so it can hold no character a URL would read. */
+export function isUrlSafePassword(password: string): boolean {
+  return /^[A-Za-z0-9._~-]+$/.test(password);
+}
+
 export function databaseEnv(database: Database): Record<string, string> {
-  return database.kind === 'compose'
-    ? { DATABASE_URL: COMPOSE_DATABASE_URL, CONTAINER_DATABASE_URL: '' }
-    : { DATABASE_URL: database.url, CONTAINER_DATABASE_URL: database.url };
+  if (database.kind === 'url') {
+    return { DATABASE_URL: database.url, CONTAINER_DATABASE_URL: database.url };
+  }
+  const { password } = database;
+  return {
+    ...(password === DEFAULT_POSTGRES_PASSWORD ? {} : { POSTGRES_PASSWORD: password }),
+    DATABASE_URL: `postgres://dispatch:${password}@localhost:5432/dispatch`,
+    CONTAINER_DATABASE_URL: '',
+  };
 }
 
 /** Tokens that would fail doctor's token check get a fresh random value; a good one is kept, so a re-run never rotates it. */
@@ -153,7 +172,7 @@ export function tokenEnv(current: Env, random: () => string): Record<string, str
   const updates: Record<string, string> = {};
   const weak = (value: string | undefined, ...defaults: string[]) =>
     value === undefined || value.length < MIN_TOKEN_LENGTH || defaults.includes(value);
-  const auth = weak(current.AUTH_TOKEN, DEV_AUTH_TOKEN) ? random() : current.AUTH_TOKEN!;
+  const auth = weak(current.AUTH_TOKEN, PUBLISHED_AUTH_TOKEN) ? random() : current.AUTH_TOKEN!;
   if (auth !== current.AUTH_TOKEN) updates.AUTH_TOKEN = auth;
   if (weak(current.OPERATOR_TOKEN, auth)) updates.OPERATOR_TOKEN = random();
   if (weak(current.SIGNER_AUTH_TOKEN, DEV_SIGNER_TOKEN)) updates.SIGNER_AUTH_TOKEN = random();
@@ -167,7 +186,15 @@ export type SignerEntry = {
   policy?: Record<string, unknown>;
 };
 
-const PINS = ['chainIds', 'allowedSafe', 'allowedMultiSend', 'allowedMultisig'] as const;
+const PINS = [
+  'chainIds',
+  'allowedSafe',
+  'allowedMultiSend',
+  'allowedMultisig',
+  // ADR-0069: about one multisig's spending limit, so init drops them with the engine's own switch.
+  'allowSpendingLimit',
+  'allowedRecipients',
+] as const;
 
 /** The pins a key needs: the chain id on Base, and its multisig or Safe for a Multisig Sender (ADR-0055). */
 function pins(choice: ChainChoice): Record<string, unknown> {
