@@ -213,6 +213,12 @@ export interface DispatchStore {
   /** ADR-0060: claimQueued for one Sender: only Dispatches it pays for, oldest first, so one Sender's queue never waits on another's. */
   claimQueuedFor(sender: SenderRef, limit: number): Promise<Dispatch[]>;
   /**
+   * ADR-0072: puts a claimed Dispatch back in the queue, to be claimed again
+   * no earlier than `notBefore`, unless it has a Transaction written down,
+   * which may have been sent. `firstClaimedAt` stays as it was.
+   */
+  requeueUnsent(dispatchId: string, notBefore: Date): Promise<void>;
+  /**
    * ADR-0060: gives every Dispatch of `sender.chain` stored with no Sender to
    * `sender` (the chain's default), whatever its status, and returns how many.
    * Idempotent: the backfill of the rows from before named Senders, and the
@@ -324,17 +330,19 @@ export interface DispatchStore {
   releaseDispatch(id: string, reason: string): Promise<'released' | 'not_held' | 'not_found'>;
   /** Up to `limit` still-PENDING Transactions, least-recently-polled first (never-polled first, then oldest-broadcast), stamping each returned row's `lastCheckedAt` — so successive calls rotate through the whole pending set rather than re-polling the same long-pending rows forever (#21). The Coordinator's own work queue for status-checking and the ABANDONED timeout, across every Dispatch. */
   listPendingTransactions(chains: ChainScope, limit: number): Promise<Transaction[]>;
-  /** issue 10 (a Transaction with no hash — a timed-out Proposal's Call, ADR-0054 — is never returned: this queue re-checks sent bytes, and it has none): up to `limit` ABANDONED Transactions whose `abandonedAt` is no earlier than `notAbandonedBefore`, oldest-abandoned first — the Coordinator's own low-frequency re-watch work queue, deliberately separate from listPendingTransactions so its own (much slower) poll cadence governs how often ABANDONED work gets touched at all. A Transaction abandoned before `notAbandonedBefore` (outside the bounded window) is excluded — the engine has genuinely stopped watching it, permanently. */
+  /** issue 10 (a Transaction with no hash — a timed-out Proposal's Call, ADR-0054 — is never returned: this queue re-checks sent bytes, and it has none): up to `limit` ABANDONED Transactions whose `abandonedAt` is no earlier than `notAbandonedBefore`, least-recently-checked first — the Coordinator's own low-frequency re-watch work queue, deliberately separate from listPendingTransactions so its own (much slower) poll cadence governs how often ABANDONED work gets touched at all. A Transaction abandoned before `notAbandonedBefore` (outside the bounded window) is excluded — the engine has genuinely stopped watching it, permanently. Rotates like listPendingTransactions, and with `uncheckedSince` leaves out what was already checked at or after it, so one pass can page through them all. */
   listAbandonedTransactions(
     chains: ChainScope,
     limit: number,
     notAbandonedBefore: Date,
+    uncheckedSince?: Date,
   ): Promise<Transaction[]>;
-  /** base-chain-handler issue 07: up to `limit` of `chain`'s CONFIRMED Transactions (per chain, so one chain's volume never crowds another's out of `limit`) whose `confirmedAt` is no earlier than `notConfirmedBefore`, oldest-confirmed first — the reorg safety net's own low-frequency re-watch work queue, mirroring listAbandonedTransactions's shape exactly. A Transaction confirmed before `notConfirmedBefore` (outside the bounded re-check window) is excluded — it's aged past the point this engine still bothers re-verifying it. */
+  /** base-chain-handler issue 07: up to `limit` of `chain`'s CONFIRMED Transactions (per chain, so one chain's volume never crowds another's out of `limit`) whose `confirmedAt` is no earlier than `notConfirmedBefore`, least-recently-checked first — the reorg safety net's own low-frequency re-watch work queue, mirroring listAbandonedTransactions's shape exactly. A Transaction confirmed before `notConfirmedBefore` (outside the bounded re-check window) is excluded — it's aged past the point this engine still bothers re-verifying it. */
   listRecentlyConfirmedTransactions(
     chain: Chain,
     limit: number,
     notConfirmedBefore: Date,
+    uncheckedSince?: Date,
   ): Promise<Transaction[]>;
   /** #57: per chain in `chains`, how many queued Dispatches, queued Relay Dispatches and PENDING Transactions are waiting — and, for a multisig chain (ADR-0054), Calls `UNPROPOSED` or `AWAITING_APPROVAL`, which wait on a chain just the same. A chain with none is absent. */
   countWaitingWork(chains: ChainScope): Promise<Map<Chain, number>>;
@@ -356,19 +364,31 @@ export interface DispatchStore {
   recordCallFailure(input: NewFailedCallInput): Promise<Transaction>;
   /** Records a re-broadcast of a Transaction's exact signed bytes — a new Attempt of the same Transaction, with the send's `error` if the chain refused it (e.g. "already known"). Updates `lastBroadcastAt` either way: a refused send is still a send, for the stuck timer. */
   recordBroadcast(transactionId: string, hash: string, error?: DispatchError): Promise<void>;
-  /** #9 (ADR-0037): atomically persists a fee-bump replacement of `predecessorId` — a new PENDING Transaction for the same Call (same dispatchId/callIndex/chain), `replacesTransactionId` set, `feeBumpAttempts` one more than the predecessor's — and marks the predecessor REPLACED. */
-  createReplacementTransaction(
-    predecessorId: string,
+  /**
+   * ADR-0037, ADR-0041: writes down the new signed bytes that take over from
+   * `predecessorIds`, every Transaction sharing one broadcast, in one step: a
+   * new PENDING Transaction for each Call, with `replacesTransactionId` set and
+   * `feeBumpAttempts` one more. Each predecessor becomes REPLACED (it may still
+   * land) or, with `dead`, DROPPED (it never can), along with any older
+   * versions named there. Null, with nothing changed, when a predecessor is no
+   * longer PENDING: something else settled or replaced it, so the new bytes
+   * must not be sent.
+   */
+  replaceTransactions(
+    predecessorIds: readonly string[],
     replacement: { signedBytes: string; hash: string },
-  ): Promise<Transaction>;
+    dead?: { reason?: DispatchError; olderVersionIds?: readonly string[] },
+  ): Promise<Transaction[] | null>;
+  /** ADR-0037: the REPLACED versions of one Call: a fee bump took over from each, and any of them may still land. */
+  listReplacedVersions(dispatchId: string, callIndex: number): Promise<Transaction[]>;
   /** #9: every Transaction carrying `hash` — more than one when a bundled broadcast covered several Calls. */
   listTransactionsByHash(hash: string): Promise<Transaction[]>;
   /** #9: records a failed (or exhausted) fee-bump attempt against the cap without creating a replacement. */
   setFeeBumpAttempts(transactionId: string, feeBumpAttempts: number): Promise<void>;
   /** #20 (ADR-0041): a Transaction written down before sending was actually sent — stamps lastBroadcastAt, and takes the hash the chain reported if it differs (Solana re-signing with a fresh blockhash). */
   recordSent(transactionId: string, hash: string, sentAt?: Date): Promise<void>;
-  /** #20: a fee-bump replacement written down before sending was refused — it becomes DROPPED, and its predecessor PENDING again. */
-  undoReplacement(replacementId: string): Promise<void>;
+  /** #20: fee-bump replacements written down before sending were refused: in one step each becomes DROPPED, and its predecessor PENDING again. */
+  undoReplacements(replacementIds: readonly string[]): Promise<void>;
   /** #20: Dispatches still `broadcasting` whose claim is older than `claimedBefore` (or was never stamped) and that still have items with no Transaction (so were never sent) — re-stamped as claimed now, so each is reclaimed by one worker at a time. */
   reclaimStaleDispatches(
     chains: ChainScope,
@@ -385,10 +405,23 @@ export interface DispatchStore {
   markDropped(transactionId: string, reason?: DispatchError): Promise<void>;
   /** `error` (ADR-0053's APPROVAL_TIMEOUT) is recorded when given; omitted leaves the row's error untouched, as before. */
   markAbandoned(transactionId: string, error?: DispatchError): Promise<void>;
-  markFailed(transactionId: string, error: DispatchError): Promise<void>;
-  markConfirmed(transactionId: string): Promise<void>;
-  /** base-chain-handler issue 07: a re-check found the receipt gone — reopens a CONFIRMED Transaction back to PENDING (clearing confirmedAt) so it re-enters the normal poll/abandonment lifecycle, rather than being left silently wrong. */
-  reopenTransaction(transactionId: string): Promise<void>;
+  /** `otherVersionIds` (here and in `markConfirmed`) are the Call's other versions at the same nonce, DROPPED in the same step: a settled Call never keeps a live version. */
+  markFailed(
+    transactionId: string,
+    error: DispatchError,
+    otherVersionIds?: readonly string[],
+  ): Promise<void>;
+  markConfirmed(transactionId: string, otherVersionIds?: readonly string[]): Promise<void>;
+  /**
+   * base-chain-handler issue 07: a re-check found the receipt gone. In one
+   * step, every Transaction that receipt settled goes back to PENDING, so it
+   * re-enters the normal poll/abandonment lifecycle, and the versions dropped
+   * when it settled go back to REPLACED, since any of them may land instead.
+   */
+  reopenTransactions(
+    transactionIds: readonly string[],
+    droppedVersionIds: readonly string[],
+  ): Promise<void>;
 
   // --- Multisig approval (ADR-0054). Only a Chain Handler with an approval capability ever reaches these. ---
 

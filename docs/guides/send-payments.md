@@ -36,7 +36,7 @@ A Dispatch can hold thousands of items, up to a 1 MiB body. Each item gets its o
 
 ## 3. Choose an Idempotency-Key
 
-Take the key from your own records, such as the payroll run or the invoice batch the payments come from. If your request times out and you send it again with the same key, the engine returns the Dispatch it already created instead of paying twice.
+Take the key from your own records, such as the payroll run or the invoice batch the payments come from. If your request times out and you send it again with the same key, the engine returns the Dispatch it already created instead of paying twice. A different set of payments needs its own key: the engine refuses one that is already used for something else with `409` and `IDEMPOTENCY_KEY_REUSED`.
 
 ## 4. Submit the Dispatch
 

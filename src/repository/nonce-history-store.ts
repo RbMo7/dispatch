@@ -18,7 +18,8 @@ export type NonceHistoryRecord = {
  * BaseChainHandler.broadcast (issue 03) on every broadcast that may have reached the node —
  * including a fee-bump replacement, which reuses the same nonce (CONTEXT.md's
  * Attempt-vs-Transaction split), so `recordNonce` for an already-recorded
- * (chain, senderAddress, nonce) is a no-op, not an error. A send that may
+ * (chain, senderAddress, nonce) keeps the latest hash, the one a node would
+ * still have pooled (ADR-0039). A send that may
  * have reached the node is recorded too (#172), so every nonce this engine
  * may have used is here: ADR-0064's detection reads the rest as another
  * sender's.

@@ -11,7 +11,7 @@ import {
   tokenReadersFor,
 } from './chain-loaders.js';
 import { config } from './config.js';
-import { db } from './db/client.js';
+import { db, queryClient } from './db/client.js';
 import { PostgresDispatchStore } from './repository/postgres-dispatch-store.js';
 import { apiSetupChecks } from './setup/api-checks.js';
 import { postgresReads } from './setup/postgres-reads.js';
@@ -39,6 +39,7 @@ const app = buildApp({
   contracts: await loadContractRegistry(store),
   readToken: tokenReadersFor(chainRegistry),
   listSenders: cachedSenders(senderConfigs, senderReadsFor(chainRegistry, store)),
+  pingDatabase: () => queryClient`select 1`,
   networkIdOf: (chain) => {
     const sender = senderConfigs.find((config) => config.chain === chain);
     return sender && networkId(sender.network);

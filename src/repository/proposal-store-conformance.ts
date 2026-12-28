@@ -6,6 +6,7 @@ import type { ChainProposalRef, CommittedAmounts, ExpectedTotals } from '../doma
 import type { SenderAddress } from '../domain/sender.js';
 import type { Transaction } from '../domain/transaction.js';
 import type { DispatchStore, NewProposalInput } from './dispatch-store.js';
+import { replaceOne } from './test-support/replace-one.js';
 
 const PAST = new Date(0);
 
@@ -535,7 +536,7 @@ export function runProposalStoreConformanceSuite(makeStore: () => DispatchStore)
         const [first] = await store.markProposalExecuting(proposal.id, 'exec-bytes', 'exec-hash');
         if (!first) throw new Error('no Call');
 
-        const replacement = await store.createReplacementTransaction(first.id, {
+        const replacement = await replaceOne(store, first.id, {
           signedBytes: 'bumped-bytes',
           hash: 'bumped-hash',
         });
@@ -628,7 +629,7 @@ export function runProposalStoreConformanceSuite(makeStore: () => DispatchStore)
         );
         const [executing] = await store.markProposalExecuting(proposal.id, 'bytes', 'hash-1');
         if (!executing) throw new Error('no Call');
-        const replacement = await store.createReplacementTransaction(executing.id, {
+        const replacement = await replaceOne(store, executing.id, {
           signedBytes: 'bytes-2',
           hash: 'hash-2',
         });

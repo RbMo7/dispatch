@@ -345,6 +345,11 @@ export function parsePolicy(curve: Curve, raw: unknown): Policy | string[] {
 export function checkPolicy(policy: Policy, effects: TransactionEffects): PolicyDecision {
   const refuse = (reason: string): PolicyDecision => ({ ok: false, reason });
 
+  const [handover] = effects.handovers;
+  if (handover !== undefined) {
+    return refuse(`${handover} gives an account away or locks it, and no payment needs it`);
+  }
+
   if (policy.chainIds) {
     if (effects.chainId === undefined) return refuse('the transaction names no chain id');
     if (!policy.chainIds.has(effects.chainId)) {
@@ -360,17 +365,36 @@ export function checkPolicy(policy: Policy, effects: TransactionEffects): Policy
       return refuse(`destination ${outside} is not in allowedDestinations`);
   }
 
-  if (
-    policy.maxNativePerTransaction !== undefined &&
-    effects.native > policy.maxNativePerTransaction
-  ) {
-    return refuse(
-      `native ${effects.native} exceeds maxNativePerTransaction ${policy.maxNativePerTransaction}`,
+  const maxNative = policy.maxNativePerTransaction;
+  const caps = policy.maxTokenPerTransaction;
+  const capsTokens = caps !== undefined && caps.size > 0;
+
+  // A Solana program can spend anything the key owns, so a cap holds only for the ones named on
+  // purpose. `allowedMultisig` has already refused every program but the ones it needs.
+  if ((maxNative !== undefined || capsTokens) && !policy.allowedMultisig) {
+    const unread = effects.unreadPrograms.find(
+      (program) => !policy.allowedDestinations?.has(program),
     );
+    if (unread !== undefined) {
+      return refuse(
+        `program ${unread} could move funds a cap can't count; list it in allowedDestinations to allow it`,
+      );
+    }
   }
 
-  const caps = policy.maxTokenPerTransaction;
-  if (caps && caps.size > 0) {
+  if (maxNative !== undefined) {
+    if (effects.native > maxNative) {
+      return refuse(`native ${effects.native} exceeds maxNativePerTransaction ${maxNative}`);
+    }
+    const [uncounted] = effects.uncountedNativeMoves;
+    if (uncounted !== undefined) {
+      return refuse(
+        `${uncounted} moves lamports that can't be counted against maxNativePerTransaction`,
+      );
+    }
+  }
+
+  if (capsTokens) {
     const bypass = effects.uncountedTokenMoves.find(
       (move) => move.token === undefined || caps.has(move.token),
     );

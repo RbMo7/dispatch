@@ -17,6 +17,7 @@ import {
   sql,
   type SQL,
 } from 'drizzle-orm';
+import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 
 import type { Database } from '../db/client.js';
 import {
@@ -201,6 +202,22 @@ function toRelayDispatch(row: RelayDispatchRow): RelayDispatch {
 }
 
 type Tx = Parameters<Parameters<Database['transaction']>[0]>[0];
+
+async function setStatus(
+  tx: Tx,
+  transactionIds: readonly string[],
+  status: TransactionStatus,
+): Promise<void> {
+  if (transactionIds.length === 0) return;
+  await tx
+    .update(transactions)
+    .set({ status })
+    .where(inArray(transactions.id, [...transactionIds]));
+}
+
+function uncheckedBefore(since: Date | undefined): SQL | undefined {
+  return since && or(isNull(transactions.lastCheckedAt), lt(transactions.lastCheckedAt, since));
+}
 
 function toKnownAsset(row: typeof knownAssets.$inferSelect): KnownAsset {
   return {
@@ -446,20 +463,26 @@ export class PostgresDispatchStore implements DispatchStore {
     // Drizzle's own camelCase mapping — the same one every other method
     // here relies on — rather than postgres.js's raw snake_case columns.
     return this.db.transaction(async (tx) => {
+      const now = new Date();
       const claimable = await tx
         .select({ id: dispatches.id })
         .from(dispatches)
-        .where(where)
+        // A `queued` row has a `claimedAt` only while it waits out an outage (`requeueUnsent`).
+        .where(and(where, or(isNull(dispatches.claimedAt), lte(dispatches.claimedAt, now))))
         .orderBy(dispatches.createdAt)
         .limit(limit)
         .for('update', { skipLocked: true });
 
       if (claimable.length === 0) return [];
 
-      const now = new Date();
       const rows = await tx
         .update(dispatches)
-        .set({ status: 'broadcasting', claimedAt: now, firstClaimedAt: now })
+        .set({
+          status: 'broadcasting',
+          claimedAt: now,
+          // Kept through a requeue, so an outage is counted from the first claim (ADR-0072).
+          firstClaimedAt: sql`coalesce(${dispatches.firstClaimedAt}, ${now.toISOString()}::timestamptz)`,
+        })
         .where(
           inArray(
             dispatches.id,
@@ -474,6 +497,19 @@ export class PostgresDispatchStore implements DispatchStore {
         .sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0))
         .map(toDispatch);
     });
+  }
+
+  async requeueUnsent(dispatchId: string, notBefore: Date): Promise<void> {
+    await this.db
+      .update(dispatches)
+      .set({ status: 'queued', claimedAt: notBefore })
+      .where(
+        and(
+          eq(dispatches.id, dispatchId),
+          eq(dispatches.status, 'broadcasting'),
+          sql`not exists (select 1 from ${transactions} where ${transactions.dispatchId} = ${dispatches.id})`,
+        ),
+      );
   }
 
   async cancelDispatch(id: string, actor: OperatorActor): Promise<CancelOutcome> {
@@ -960,9 +996,22 @@ export class PostgresDispatchStore implements DispatchStore {
   }
 
   async listPendingTransactions(chains: ChainScope, limit: number): Promise<Transaction[]> {
+    return this.checkNext(
+      and(eq(transactions.status, 'PENDING'), inArray(transactions.chain, chains)),
+      transactions.broadcastAt,
+      limit,
+    );
+  }
+
+  /** Up to `limit` of `where`, least recently checked first (`tieBreak` between equals), stamped as checked now. */
+  private async checkNext(
+    where: SQL | undefined,
+    tieBreak: AnyPgColumn,
+    limit: number,
+  ): Promise<Transaction[]> {
     const rows = await this.db.query.transactions.findMany({
-      where: and(eq(transactions.status, 'PENDING'), inArray(transactions.chain, chains)),
-      orderBy: [sql`${transactions.lastCheckedAt} asc nulls first`, transactions.broadcastAt],
+      where,
+      orderBy: [sql`${transactions.lastCheckedAt} asc nulls first`, tieBreak],
       limit,
     });
     if (rows.length === 0) return [];
@@ -984,37 +1033,39 @@ export class PostgresDispatchStore implements DispatchStore {
     chains: ChainScope,
     limit: number,
     notAbandonedBefore: Date,
+    uncheckedSince?: Date,
   ): Promise<Transaction[]> {
-    const rows = await this.db.query.transactions.findMany({
-      where: and(
+    return this.checkNext(
+      and(
         eq(transactions.status, 'ABANDONED'),
         isNotNull(transactions.hash),
         inArray(transactions.chain, chains),
         gte(transactions.abandonedAt, notAbandonedBefore),
+        uncheckedBefore(uncheckedSince),
       ),
-      orderBy: transactions.abandonedAt,
+      transactions.abandonedAt,
       limit,
-    });
-    return rows.map(toTransaction);
+    );
   }
 
   async listRecentlyConfirmedTransactions(
     chain: Chain,
     limit: number,
     notConfirmedBefore: Date,
+    uncheckedSince?: Date,
   ): Promise<Transaction[]> {
-    const rows = await this.db.query.transactions.findMany({
-      where: and(
+    return this.checkNext(
+      and(
         eq(transactions.chain, chain),
         eq(transactions.status, 'CONFIRMED'),
         // A Call a proposal's other executor confirmed (#88) has no signed bytes of ours to re-check.
         isNotNull(transactions.signedBytes),
         gte(transactions.confirmedAt, notConfirmedBefore),
+        uncheckedBefore(uncheckedSince),
       ),
-      orderBy: transactions.confirmedAt,
+      transactions.confirmedAt,
       limit,
-    });
-    return rows.map(toTransaction);
+    );
   }
 
   async createTransaction(input: NewTransactionInput): Promise<Transaction> {
@@ -1039,43 +1090,74 @@ export class PostgresDispatchStore implements DispatchStore {
     return toTransaction(row);
   }
 
-  async createReplacementTransaction(
-    predecessorId: string,
+  async replaceTransactions(
+    predecessorIds: readonly string[],
     replacement: { signedBytes: string; hash: string },
-  ): Promise<Transaction> {
+    dead?: { reason?: DispatchError; olderVersionIds?: readonly string[] },
+  ): Promise<Transaction[] | null> {
+    if (predecessorIds.length === 0) return [];
     return this.db.transaction(async (tx) => {
-      const predecessor = await tx.query.transactions.findFirst({
-        where: eq(transactions.id, predecessorId),
+      // Locked, so of two writers replacing the same Transaction only one finds it PENDING.
+      const locked = await tx
+        .select()
+        .from(transactions)
+        .where(inArray(transactions.id, [...predecessorIds]))
+        .orderBy(transactions.id)
+        .for('update');
+      const byId = new Map(locked.map((row) => [row.id, row]));
+      const predecessors = predecessorIds.map((id) => {
+        const row = byId.get(id);
+        if (!row) throw new Error(`Unknown transaction: ${id}`);
+        return row;
       });
-      if (!predecessor) {
-        throw new Error(`Unknown transaction: ${predecessorId}`);
-      }
+      if (predecessors.some((row) => row.status !== 'PENDING')) return null;
+
       const now = new Date();
-      const [row] = await tx
+      const rows = await tx
         .insert(transactions)
-        .values({
-          dispatchId: predecessor.dispatchId,
-          callIndex: predecessor.callIndex,
-          chain: predecessor.chain,
-          signedBytes: replacement.signedBytes,
-          hash: replacement.hash,
-          broadcastAt: now,
-          lastBroadcastAt: now,
-          replacesTransactionId: predecessor.id,
-          feeBumpAttempts: predecessor.feeBumpAttempts + 1,
-          proposalId: predecessor.proposalId,
-          proposalPosition: predecessor.proposalPosition,
-        })
+        .values(
+          predecessors.map((predecessor) => ({
+            dispatchId: predecessor.dispatchId,
+            callIndex: predecessor.callIndex,
+            chain: predecessor.chain,
+            signedBytes: replacement.signedBytes,
+            hash: replacement.hash,
+            broadcastAt: now,
+            lastBroadcastAt: now,
+            replacesTransactionId: predecessor.id,
+            feeBumpAttempts: predecessor.feeBumpAttempts + 1,
+            proposalId: predecessor.proposalId,
+            proposalPosition: predecessor.proposalPosition,
+          })),
+        )
         .returning();
-      if (!row) {
-        throw new Error('Failed to create replacement Transaction');
-      }
       await tx
         .update(transactions)
-        .set({ status: 'REPLACED' })
-        .where(eq(transactions.id, predecessorId));
-      return toTransaction(row);
+        .set({
+          status: dead ? 'DROPPED' : 'REPLACED',
+          ...(dead?.reason ? { error: dead.reason } : {}),
+        })
+        .where(inArray(transactions.id, [...predecessorIds]));
+      await setStatus(tx, dead?.olderVersionIds ?? [], 'DROPPED');
+
+      const byPredecessor = new Map(rows.map((row) => [row.replacesTransactionId, row]));
+      return predecessorIds.map((id) => {
+        const row = byPredecessor.get(id);
+        if (!row) throw new Error('Failed to create replacement Transaction');
+        return toTransaction(row);
+      });
     });
+  }
+
+  async listReplacedVersions(dispatchId: string, callIndex: number): Promise<Transaction[]> {
+    const rows = await this.db.query.transactions.findMany({
+      where: and(
+        eq(transactions.dispatchId, dispatchId),
+        eq(transactions.callIndex, callIndex),
+        eq(transactions.status, 'REPLACED'),
+      ),
+    });
+    return rows.map(toTransaction);
   }
 
   async listTransactionsByHash(hash: string): Promise<Transaction[]> {
@@ -1101,22 +1183,18 @@ export class PostgresDispatchStore implements DispatchStore {
       .where(eq(transactions.id, transactionId));
   }
 
-  async undoReplacement(replacementId: string): Promise<void> {
+  async undoReplacements(replacementIds: readonly string[]): Promise<void> {
+    if (replacementIds.length === 0) return;
     await this.db.transaction(async (tx) => {
-      const replacement = await tx.query.transactions.findFirst({
-        where: eq(transactions.id, replacementId),
+      const replacements = await tx.query.transactions.findMany({
+        where: inArray(transactions.id, [...replacementIds]),
       });
-      if (!replacement?.replacesTransactionId) {
-        throw new Error(`Not a replacement transaction: ${replacementId}`);
+      const predecessorIds = replacements.flatMap((row) => row.replacesTransactionId ?? []);
+      if (predecessorIds.length !== replacementIds.length) {
+        throw new Error(`Not all replacement transactions: ${replacementIds.join(', ')}`);
       }
-      await tx
-        .update(transactions)
-        .set({ status: 'DROPPED' })
-        .where(eq(transactions.id, replacementId));
-      await tx
-        .update(transactions)
-        .set({ status: 'PENDING' })
-        .where(eq(transactions.id, replacement.replacesTransactionId));
+      await setStatus(tx, replacementIds, 'DROPPED');
+      await setStatus(tx, predecessorIds, 'PENDING');
     });
   }
 
@@ -1320,25 +1398,45 @@ export class PostgresDispatchStore implements DispatchStore {
       .where(eq(transactions.id, transactionId));
   }
 
-  async markFailed(transactionId: string, error: DispatchError): Promise<void> {
-    await this.db
-      .update(transactions)
-      .set({ status: 'FAILED', error, failedAt: new Date() })
-      .where(eq(transactions.id, transactionId));
+  async markFailed(
+    transactionId: string,
+    error: DispatchError,
+    otherVersionIds: readonly string[] = [],
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(transactions)
+        .set({ status: 'FAILED', error, failedAt: new Date() })
+        .where(eq(transactions.id, transactionId));
+      await setStatus(tx, otherVersionIds, 'DROPPED');
+    });
   }
 
-  async markConfirmed(transactionId: string): Promise<void> {
-    await this.db
-      .update(transactions)
-      .set({ status: 'CONFIRMED', confirmedAt: new Date() })
-      .where(eq(transactions.id, transactionId));
+  async markConfirmed(
+    transactionId: string,
+    otherVersionIds: readonly string[] = [],
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(transactions)
+        .set({ status: 'CONFIRMED', confirmedAt: new Date(), error: null })
+        .where(eq(transactions.id, transactionId));
+      await setStatus(tx, otherVersionIds, 'DROPPED');
+    });
   }
 
-  async reopenTransaction(transactionId: string): Promise<void> {
-    await this.db
-      .update(transactions)
-      .set({ status: 'PENDING', confirmedAt: null })
-      .where(eq(transactions.id, transactionId));
+  async reopenTransactions(
+    transactionIds: readonly string[],
+    droppedVersionIds: readonly string[],
+  ): Promise<void> {
+    if (transactionIds.length === 0) return;
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(transactions)
+        .set({ status: 'PENDING', error: null, confirmedAt: null, failedAt: null })
+        .where(inArray(transactions.id, [...transactionIds]));
+      await setStatus(tx, droppedVersionIds, 'REPLACED');
+    });
   }
 
   async noteUnproposed(inputs: NewUnproposedInput[]): Promise<Transaction[]> {

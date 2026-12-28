@@ -1,19 +1,23 @@
 # CONTAINER_DATABASE_URL (written by `pnpm dispatch init` for a database of your own) replaces Compose's Postgres.
-x-database-url: &database-url ${CONTAINER_DATABASE_URL:-postgres://dispatch:dispatch@postgres:5432/dispatch}
+# POSTGRES_PASSWORD goes into a URL as it is: letters, digits and . _ ~ - only.
+x-database-url: &database-url ${CONTAINER_DATABASE_URL:-postgres://dispatch:${POSTGRES_PASSWORD:-dispatch}@postgres:5432/dispatch}
 x-signer-url: &signer-url http://signer:8421
 # Engine and Signer share one bearer token (ADR-0046), read from .env; `pnpm dispatch init` generates it.
-# Without one, both fall back to the dev-only token: never use that in a real deployment.
-x-signer-auth-token: &signer-auth-token ${SIGNER_AUTH_TOKEN:-dev-only-signer-token}
+# Without one the Signer refuses to start.
+x-signer-auth-token: &signer-auth-token ${SIGNER_AUTH_TOKEN:-}
 
 services:
   postgres:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: dispatch
-      POSTGRES_PASSWORD: dispatch
+      # Read only when the volume is created: changing it later needs an ALTER ROLE too
+      # (docs/self-hosting/install.md). `pnpm dispatch init` generates one for a new volume.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dispatch}
       POSTGRES_DB: dispatch
+    # This machine only, for migrations and `pnpm dispatch doctor`. Containers use the Compose network.
     ports:
-      - '5432:5432'
+      - '127.0.0.1:5432:5432'
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -48,6 +52,8 @@ services:
   worker:
     build: .
     command: ['node', 'dist/worker.js']
+    # It stops itself when another worker takes over while its database connection is down.
+    restart: unless-stopped
     # Chain, auth and RPC settings (.env.example); the lines below override what they must.
     env_file:
       - path: .env
@@ -94,8 +100,9 @@ services:
     volumes:
       - ./signer/local:/app/local:ro
       - signer-record:/app/record
+    # This machine only, for `pnpm dispatch doctor`. The worker uses the Compose network.
     ports:
-      - '8421:8421'
+      - '127.0.0.1:8421:8421'
 
 volumes:
   postgres-data:

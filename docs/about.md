@@ -57,7 +57,7 @@ The worker checks every signature it gets back against the Sender's address befo
 
 Both chains are proven end to end against their test networks: Solana devnet, including a run of 500 payments, and Base Sepolia, including a run of more than 100 transactions with a real fee bump and an on-chain nonce audit. Multisig Senders are proven against devnet and Base Sepolia. Nothing has run on mainnet yet, and the AWS KMS backend is proven only against mocks ([issue #61](https://github.com/RbMo7/dispatch/issues/61)). Clear the [mainnet checklist](./self-hosting/mainnet.md) before you send real money.
 
-Not built yet: webhooks, Ethereum L1, a pool of Senders that shares one stream of work, a registry for your own contract ABIs and program IDLs, and Solana durable nonces. [What's new](./changelog.md) lists what this release adds.
+Not built yet: webhooks, Ethereum L1, a pool of Senders that shares one stream of work, and Solana durable nonces. [What's new](./changelog.md) lists what this release adds.
 
 ## Next steps
 
