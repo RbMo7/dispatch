@@ -79,7 +79,8 @@ Id `configuration.tokens`. Runs in doctor and the API, the process that holds bo
 
 Checks the API's bearer tokens, without showing them:
 
-- It fails when `AUTH_TOKEN` is unset, is the development default `dev-secret`, or is shorter than 32 characters. Anyone who guesses it can submit and cancel Dispatches.
+- It fails when `AUTH_TOKEN` is unset or is `dev-secret`, a value once published in this repository. The API does not start with either.
+- It fails when `AUTH_TOKEN` is shorter than 32 characters. Anyone who guesses it can submit and cancel Dispatches.
 - It fails when `OPERATOR_TOKEN` equals `AUTH_TOKEN` or is shorter than 32 characters. An application holding the operator token could release its own held Dispatches.
 - It warns when `OPERATOR_TOKEN` is unset. The console is then read-only, and no Flag Rule can hold a Dispatch.
 

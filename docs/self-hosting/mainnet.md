@@ -10,7 +10,8 @@ Clear every item before the first mainnet transaction.
 
 - [ ] No address in the mainnet Signer's config uses the `keyfile` backend, and its startup log has no `WARNING: the keyfile backend` line.
 - [ ] If any address uses `local`: the passphrase and the key files are backed up separately, the passphrase comes from a mounted secret file, the keystore directory is `0700`, and every `local` address has a tight policy and holds little.
-- [ ] `SIGNER_AUTH_TOKEN` is a fresh random value (`openssl rand -hex 32`), set identically on the worker and the Signer, used in no other environment, and not Compose's `dev-only-signer-token`.
+- [ ] `SIGNER_AUTH_TOKEN` is a fresh random value (`openssl rand -hex 32`), set identically on the worker and the Signer, used in no other environment, and not one from an example.
+- [ ] Postgres has a password of its own and is reachable only from the API and the worker. Anyone who can write to the database can queue payments without the API token. Compose publishes its Postgres to its own machine only, with the password `dispatch` unless `POSTGRES_PASSWORD` is set.
 - [ ] Every address has a policy. On Base it has `chainIds: [8453]`. Every address has `allowedDestinations` and caps sized to what one transaction should ever move.
 - [ ] If a key has `requireSignedPayments`: the key that signs the lists lives on a machine that is neither the engine's nor the Signer's, the Signer's RPC URLs belong to another provider than the engine's, `SIGNER_RECORD` is on a disk that survives a redeploy, and the people who sign lists know to check the chain before they sign a failed payment again. Signed lists have run on test networks only.
 - [ ] Every Privy wallet has an owner (`owner_id` set), `PRIVY_AUTHORIZATION_KEY` is set on the Signer, and the authorization key is a fresh one made for mainnet that has never been pasted into chat, a ticket, or a commit.
@@ -19,7 +20,7 @@ Clear every item before the first mainnet transaction.
 - [ ] The Signer is reachable only from the worker. Its port is not published to the internet. The API's environment has no `SIGNER_URL` or `SIGNER_AUTH_TOKEN`.
 - [ ] The audit log goes somewhere durable, with alerts on `refused`, `failed`, and `rejected` 401 and 404 lines.
 - [ ] A small mainnet smoke test has landed first: one small Payment per enabled chain, confirmed on-chain, with a matching `signed` audit line, before any real volume.
-- [ ] Every mainnet chain in `ENABLED_CHAINS` stays enabled while it has transactions in flight. Removing a chain with a `PENDING` transaction stops confirmation tracking for every chain until #57 is fixed.
+- [ ] Every mainnet chain in `ENABLED_CHAINS` stays enabled while it has transactions in flight. The worker does not confirm or resend a disabled chain's transactions until the chain is enabled again.
 - [ ] If you use a Multisig Sender, the engine's key can never approve. On Solana the member key holds exactly Initiate and Execute (permission mask 5) and never Vote. On Base the executor is not an owner of the Safe and is registered as a delegate. The engine refuses to start otherwise, but check it in the multisig's app yourself.
 - [ ] Every multisig key has `allowedMultisig` (Solana) or `allowedSafe` and `chainIds: [8453]` (Base) in its policy, pinned to the one multisig. The engine's startup checks this: it refuses to start if the Signer reports a different pin or none, so confirm the worker's startup log has `checks passed`.
 - [ ] A multisig's engine key on `local` is a weaker choice than on `aws-kms` or `privy`: a host compromise exposes it. It can only propose, execute and close, so the policy pin matters most for it.

@@ -449,6 +449,7 @@ async function buildContractApp() {
     },
   ]);
   const routes: string[] = [];
+  const database = { up: true };
   const app = buildApp({
     store,
     chainRegistry,
@@ -459,6 +460,7 @@ async function buildContractApp() {
     readToken: { base: readToken, solana: readToken },
     listSenders: () => Promise.all(senderConfigs.map((config) => readSender(config, senderReads))),
     readSetup,
+    pingDatabase: () => (database.up ? Promise.resolve() : Promise.reject(new Error('down'))),
   });
   app.addHook('onRoute', ({ method, url }) => {
     for (const m of [method].flat()) {
@@ -467,7 +469,7 @@ async function buildContractApp() {
     }
   });
   await app.ready();
-  return { app, store, routes };
+  return { app, store, routes, database };
 }
 
 const SAFE_SENDER = '0x5afe000000000000000000000000000000005afe';
@@ -491,10 +493,12 @@ describe('docs/openapi.yaml against the real routes', () => {
   let app: Awaited<ReturnType<typeof buildContractApp>>['app'];
   let store: InMemoryDispatchStore;
   let servedV1Routes: string[];
+  let database: { up: boolean };
   /** The spec's example Dispatch and Flag Rule ids are real ones from a live engine; each maps to the id the test engine gave the same request. */
   const ids = new Map<string, string>();
 
   async function send(scenario: Scenario) {
+    database.up = scenario.status !== '503';
     const path = scenario.path.replace(/\{(\w+)\}/g, (_, key: string) => {
       const value = scenario.pathParams[key] ?? '';
       return scenario.status === '404' ? value : (ids.get(value) ?? value);
@@ -536,7 +540,7 @@ describe('docs/openapi.yaml against the real routes', () => {
 
   beforeAll(async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW });
-    ({ app, store, routes: servedV1Routes } = await buildContractApp());
+    ({ app, store, database, routes: servedV1Routes } = await buildContractApp());
     expect(servedV1Routes).not.toHaveLength(0);
   });
 

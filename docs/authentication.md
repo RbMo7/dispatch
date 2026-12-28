@@ -10,7 +10,7 @@ Put the token in the `Authorization` header of every request:
 curl -s "$DISPATCH_URL/v1/senders" -H "Authorization: Bearer $DISPATCH_TOKEN"
 ```
 
-`GET /health` and the docs at `/docs` need no token. The web console signs in with either token and sends it on every request it makes. An operator token session also shows the operator pages.
+`GET /health`, `GET /ready` and the docs at `/docs` need no token. The web console signs in with either token and sends it on every request it makes. An operator token session also shows the operator pages.
 
 ## A wrong or missing token
 
@@ -48,7 +48,7 @@ Both tokens are shared secrets, not identities. The activity record says which t
 
 ## Choose and rotate the token
 
-The engine starts with `AUTH_TOKEN=dev-secret` if you set nothing. Always set your own. Generate a long random one:
+The API refuses to start when `AUTH_TOKEN` is unset or empty, or is `dev-secret`, a value these docs once published. `pnpm dispatch init` generates one for you. To make one yourself:
 
 ```sh
 openssl rand -hex 32

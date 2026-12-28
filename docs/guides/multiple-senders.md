@@ -106,7 +106,7 @@ curl -s -X POST "$DISPATCH_URL/v1/dispatch" \
 { "dispatchId": "ea2d0802-a93a-4dc1-8a4e-e80c5e5d5ecc", "status": "queued" }
 ```
 
-`sender` takes a Sender's name, never its address. The Idempotency-Key rules do not change. A repeated key returns the stored Dispatch, even when the repeated request names a different Sender. A multisig treasury proposes only transfers, so send a `call` item from `payouts` instead.
+`sender` takes a Sender's name, never its address. The Idempotency-Key rules do not change. The same key with a different `sender` is another request, so it is refused with `409` and `IDEMPOTENCY_KEY_REUSED`, and nothing is paid from either Sender. A multisig treasury proposes only transfers, so send a `call` item from `payouts` instead.
 
 ## 5. Read the Sender back
 

@@ -281,7 +281,7 @@ The engine and the Signer share one token. Generate a long random one:
 openssl rand -hex 32
 ```
 
-Set it as `SIGNER_AUTH_TOKEN` on the Signer and, unchanged, as `SIGNER_AUTH_TOKEN` on the engine's worker. The Signer refuses to start without a token and answers `401` to a wrong one. Never use Compose's `dev-only-signer-token`, and never reuse a token between environments.
+Set it as `SIGNER_AUTH_TOKEN` on the Signer and, unchanged, as `SIGNER_AUTH_TOKEN` on the engine's worker. The Signer refuses to start without a token and answers `401` to a wrong one. Never use a token from an example, and never reuse a token between environments.
 
 To rotate the token:
 

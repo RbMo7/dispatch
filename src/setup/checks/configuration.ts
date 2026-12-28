@@ -1,8 +1,8 @@
+import { PUBLISHED_AUTH_TOKEN } from '../../api/operator-auth.js';
 import { CHAINS } from '../../domain/chain.js';
 import { fail, pass, warn, type Check, type CheckResult, type Fix } from '../check.js';
 import { senderVariable, type Settings } from '../settings.js';
 
-export const DEV_AUTH_TOKEN = 'dev-secret';
 export const MIN_TOKEN_LENGTH = 32;
 const TOKEN_VALUE = `a random value of at least ${MIN_TOKEN_LENGTH} characters, such as the output of \`openssl rand -hex 32\``;
 
@@ -41,8 +41,13 @@ function judgeTokens(auth: string | undefined, operator: string | undefined): Ch
   const operatorFix: Fix = { setting: 'OPERATOR_TOKEN', value: `${TOKEN_VALUE}, not AUTH_TOKEN` };
   const failures: { finding: string; fix: Fix }[] = [];
 
-  if (auth === undefined || auth === '' || auth === DEV_AUTH_TOKEN) {
-    failures.push({ finding: 'AUTH_TOKEN is the development default', fix: authFix });
+  if (auth === undefined || auth.trim() === '') {
+    failures.push({ finding: 'AUTH_TOKEN is not set, so the API does not start', fix: authFix });
+  } else if (auth === PUBLISHED_AUTH_TOKEN) {
+    failures.push({
+      finding: `AUTH_TOKEN is "${PUBLISHED_AUTH_TOKEN}", which anyone can read, so the API does not start`,
+      fix: authFix,
+    });
   } else if (auth.length < MIN_TOKEN_LENGTH) {
     failures.push({
       finding: `AUTH_TOKEN is shorter than ${MIN_TOKEN_LENGTH} characters`,

@@ -1,13 +1,10 @@
 import type { FastifyPluginAsync } from 'fastify';
 
 import type { ChainRegistry, RegisteredSender } from '../chain-registry/chain-registry.js';
-import type {
-  BulkCallPlan,
-  BulkCallRequest,
-  ChainHandler,
-} from '../chain-handler/chain-handler.js';
+import type { BulkCallPlan, ChainHandler } from '../chain-handler/chain-handler.js';
 import type { Call, DispatchItem, Payment } from '../domain/call.js';
 import type { Chain } from '../domain/chain.js';
+import type { Dispatch } from '../domain/dispatch.js';
 import type { DispatchError } from '../domain/errors.js';
 import { NATIVE_ASSETS } from '../domain/known-asset.js';
 import { err, ok, type Result } from '../domain/result.js';
@@ -20,6 +17,7 @@ import {
 } from './dispatch-list.js';
 import { type ApproverLabelOf, readDispatchView } from './dispatch-view.js';
 import { findHoldMatches } from './hold-check.js';
+import { isRepeatOf, keyReused, type ManagedRequest } from './idempotency.js';
 import type { AssetDecimals } from '../asset-registry/asset-registry.js';
 import type { Known } from '../effects/view.js';
 import {
@@ -92,15 +90,9 @@ const postDispatchSchema = {
   },
 };
 
-type PostDispatchBody = {
-  chain: Chain;
+type PostDispatchBody = ManagedRequest & {
   mode?: 'managed' | 'relay';
-  retryPolicy?: boolean;
-  items?: Record<string, unknown>[];
   signedTransaction?: string;
-  signedPayments?: string;
-  sender?: string;
-  bulkCall?: BulkCallRequest;
 };
 
 const INTEGER_STRING = /^\d+$/;
@@ -257,6 +249,12 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
           signedTransaction,
         });
 
+        if (
+          relayDispatch.chain !== chain ||
+          relayDispatch.signedTransaction !== signedTransaction
+        ) {
+          return reply.code(409).send(keyReused(idempotencyKey, relayDispatch));
+        }
         return reply.code(202).send({ dispatchId: relayDispatch.id, status: relayDispatch.status });
       }
 
@@ -270,6 +268,15 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
       if (signedPayments === undefined && items.length === 0) {
         return reply.code(400).send({ error: 'items must be a non-empty array' });
       }
+
+      // ADR-0021: a repeat gets its Dispatch whatever has changed since, such as an expired list or
+      // a disabled asset: told only that, a caller could send the same payments under another key.
+      const answer = (dispatch: Dispatch) =>
+        isRepeatOf(dispatch, request.body, nameOf)
+          ? reply.code(202).send({ dispatchId: dispatch.id, status: dispatch.status })
+          : reply.code(409).send(keyReused(idempotencyKey, dispatch));
+      const existing = await store.findDispatchByIdempotencyKey(idempotencyKey);
+      if (existing) return answer(existing);
 
       // ADR-0060: the Sender it pays from, and so the handler that builds its Calls.
       const sender = chainRegistry.resolveSender(chain, request.body.sender);
@@ -285,15 +292,7 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
           sender: sender.value.address,
           now: new Date(),
         });
-        if (!listed.ok) {
-          // A repeat of an accepted request still gets its Dispatch: told only
-          // "expired", a caller could sign the same payments again.
-          const existing = await store.findDispatchByIdempotencyKey(idempotencyKey);
-          if (existing?.signedPayments === signedPayments) {
-            return reply.code(202).send({ dispatchId: existing.id, status: existing.status });
-          }
-          return reply.code(400).send(listed.error satisfies DispatchError);
-        }
+        if (!listed.ok) return reply.code(400).send(listed.error satisfies DispatchError);
         items = listed.value;
       } else if (listKeys && !handler.approval) {
         // A Multisig Sender's unsigned Dispatch goes to its Approvers instead.
@@ -371,7 +370,8 @@ export const registerDispatchRoutes: FastifyPluginAsync<DispatchRouteDeps> = (ap
         ),
       });
 
-      return reply.code(202).send({ dispatchId: dispatch.id, status: dispatch.status });
+      // Two requests racing on one key: the loser reads back the winner's Dispatch.
+      return answer(dispatch);
     },
   );
 

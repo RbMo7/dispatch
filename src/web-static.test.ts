@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -9,7 +10,7 @@ import { webStatic } from './web-static.js';
 
 const root = mkdtempSync(path.join(tmpdir(), 'web-engine-'));
 for (const [file, body] of [
-  ['console/index.html', '<title>console</title>'],
+  ['console/index.html', '<title>console</title><script>theme()</script>'],
   ['docs/index.html', '<title>docs</title>'],
   ['assets/console-abc123.js', 'console.log(1)'],
 ]) {
@@ -41,9 +42,25 @@ describe('webStatic, with an engine build on disk', () => {
       const response = await app.inject({ method: 'GET', url });
       expect(response.statusCode).toBe(200);
       expect(response.headers['content-type']).toMatch(/^text\/html/);
-      expect(response.body).toBe('<title>console</title>');
+      expect(response.body).toContain('<title>console</title>');
     },
   );
+
+  it("runs only this engine's scripts, and never inside another site's frame", async () => {
+    const app = await appWith(root);
+    const { headers } = await app.inject({ method: 'GET', url: '/console' });
+    const hash = createHash('sha256').update('theme()').digest('base64');
+    const policy = String(headers['content-security-policy']).split('; ');
+
+    expect(policy).toContain(`script-src 'self' 'sha256-${hash}'`);
+    expect(policy).toContain("default-src 'self'");
+    expect(policy).toContain("frame-ancestors 'none'");
+    expect(headers).toMatchObject({
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'no-referrer',
+    });
+  });
 
   it.each(['/docs', '/docs/anything', '/docs/api/dispatch'])(
     'serves the docs page at %s',
