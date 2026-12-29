@@ -2,14 +2,14 @@
 
 An open-source, self-hosted execution engine for blockchain transactions. You hand it payments or contract calls, or a transaction your own users already signed, and it handles the error-prone part of getting them onto a chain reliably: nonce sequencing, batching, delivery retries, stuck-transaction handling and confirmation tracking.
 
-The documentation is in [`docs/`](./docs/), and the API process serves it as a site at `/docs`:
+The documentation is in `docs/`, starting at [`docs/about.md`](./docs/about.md), and the API process serves it as a site at `/docs`:
 
-- [`docs/about.md`](./docs/about.md) and the rest of Get started: what this is, the [Quickstart](./docs/quickstart.md) to a confirmed payment on Base Sepolia or Solana devnet, authentication, requests, errors, the Dispatch lifecycle, pagination and polling
-- [`docs/guides/`](./docs/guides/): task walk-throughs, from a batch of payments to Relay, Bulk Call, contract calls, a multisig, more than one Sender, Known Assets, registering a contract's ABI or IDL, Flag Rules, cancelling and tracking
+- [`docs/about.md`](./docs/about.md) and the rest of Get started: what this is, the [Quickstart](./docs/quickstart.md) to a confirmed payment on Base Sepolia or Solana devnet, authentication, requests, errors, the [Dispatch lifecycle](./docs/lifecycle.md), pagination and polling
+- `docs/guides/`: task walk-throughs, from [a batch of payments](./docs/guides/send-payments.md) to Relay, Bulk Call, contract calls, a multisig, more than one Sender, Known Assets, registering a contract's ABI or IDL, Flag Rules, cancelling and tracking
 - [`docs/openapi.yaml`](./docs/openapi.yaml): the HTTP API, every route, parameter, status and body, with real examples. The site's reference pages are built from it, and `src/api/openapi.contract.test.ts` holds the routes to it
-- [`docs/self-hosting/`](./docs/self-hosting/): install, every environment variable, the Signer, a multisig Sender, the console, troubleshooting and the mainnet checklist
+- `docs/self-hosting/`: [install](./docs/self-hosting/install.md), every environment variable, the Signer, a multisig Sender, the console, troubleshooting and the mainnet checklist
 - [`CONTEXT.md`](./CONTEXT.md): vocabulary (Managed vs Relay Dispatch, Sender, Signer, Call, Retry Policy, and the rest)
-- [`docs/adr/`](./docs/adr/): every architectural decision and why it was made. These stay in the repo and are not part of the site
+- `docs/adr/`: every architectural decision and why it was made, numbered in order from [ADR-0001](./docs/adr/0001-typescript-over-go.md). These stay in the repo and are not part of the site
 - [`AGENTS.md`](./AGENTS.md): how this repo's specs, tickets and conventions fit together
 
 ## Status
